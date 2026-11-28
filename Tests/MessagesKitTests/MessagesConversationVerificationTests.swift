@@ -67,6 +67,23 @@ struct MessagesConversationVerificationTests {
         #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
     }
 
+    @Test(arguments: ["chat", "message"])
+    func creationPreservesLeadingGUIDBytes(_ table: String) throws {
+        let fx = try fixture()
+        if table == "chat" {
+            try fx.exec("UPDATE chat SET guid=CAST(X'EFBBBF6964' AS TEXT) WHERE rowid=3")
+        }
+        let before = try baseline(fx)
+        try send(fx)
+        if table == "message" {
+            try fx.exec("UPDATE message SET guid=CAST(X'EFBBBF6964' AS TEXT) WHERE rowid=60")
+        }
+        let result = try #require(try read(fx, before))
+        let observed = table == "chat" ? result.conversation.guid : result.messageGUID
+        #expect(observed.utf8.elementsEqual("\u{FEFF}id".utf8))
+        #expect(result.observation == .presentAtBaseline)
+    }
+
     @Test func exactExistingDMReturnsObservedIdentity() throws {
         let fx = try fixture(), before = try baseline(fx)
         try send(fx)
@@ -140,6 +157,40 @@ struct MessagesConversationVerificationTests {
             #expect(try read(fx, before)?.messageRowid == 60)
         }
     }
+
+    @Test(arguments: ["iMessage", "SMS"])
+    func concurrentFileOnlyMessageRequiresAnExactTextComparison(service: String) throws {
+        let fx = try fixture(), before = try baseline(fx)
+        try send(fx)
+        try send(fx, id: 61, chat: 1)
+        let placeholder = "\u{fffc}"
+        try fx.exec("UPDATE message SET service='\(service)' WHERE ROWID=61")
+        try fx.exec("UPDATE message SET text='\(placeholder)' WHERE ROWID=60")
+        #expect(try read(fx, before, text: placeholder)?.messageRowid == 60)
+        try fx.exec("UPDATE message SET text='\(text)' WHERE ROWID=60")
+
+        let file = NSMutableAttributedString(string: placeholder)
+        let range = NSRange(location: 0, length: file.length)
+        file.addAttribute(NSAttributedString.Key("__kIMMessagePartAttributeName"), value: NSNumber(value: 0), range: range)
+        file.addAttribute(NSAttributedString.Key("__kIMFileTransferGUIDAttributeName"), value: "a10", range: range)
+        let archive = NSArchiver.archivedData(withRootObject: file).map { String(format: "%02x", $0) }.joined()
+        try fx.exec("""
+            UPDATE message SET service='\(service)', text=NULL, attributedBody=X'\(archive)' WHERE ROWID=61;
+            INSERT INTO message_attachment_join VALUES (61,10);
+            """)
+        #expect(try read(fx, before)?.messageRowid == 60)
+
+        // A separate outgoing row with contradictory text cannot be excluded.
+        try fx.exec("UPDATE message SET text='another text' WHERE ROWID=61")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+
+        // A literal placeholder in the request must not match a file part.
+        try fx.exec("UPDATE message SET text='\(placeholder)' WHERE ROWID IN (60,61)")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) {
+            try read(fx, before, text: placeholder)
+        }
+    }
+
 
     @Test func noNewMessageAndReusedRowidCannotMatchOldText() throws {
         let fx = try fixture()

@@ -451,6 +451,9 @@ support or live reliability.
 12. DM/group creation previews resolved recipients and initial content; upstream
     requires an initial send, so the command documents that side effect. Return
     the verified conversation identity, never a boolean when resolution fails.
+    Preserve the stored GUID bytes in the creation result. If a GUID contains
+    a format control such as U+FEFF, use the returned local chat ROWID for
+    history and the chat and message ROWIDs for an exact get in the same database.
     An iMessage account selection in AppleScript cannot verify creation transport.
     On macOS 27.2, Messages can look up an existing DM by handle across services,
     then dispatch using that chat’s account. The scripting send command accepts

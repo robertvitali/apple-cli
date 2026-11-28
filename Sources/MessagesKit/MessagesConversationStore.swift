@@ -189,7 +189,7 @@ enum MessagesConversationStore {
     static func verifiedConversation(header: Header, members: [MessagesConversationAddress],
                                      in scope: SQLiteReadTransaction) throws -> Conversation {
         guard !members.isEmpty, let bytes = header.guidBytes, !bytes.isEmpty, bytes.count <= 512,
-              let guid = String(data: bytes, encoding: .utf8),
+              let guid = exactUTF8(bytes),
               !guid.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw Failure.invalidObservation
         }

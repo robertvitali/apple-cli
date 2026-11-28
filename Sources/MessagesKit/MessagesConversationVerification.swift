@@ -69,9 +69,9 @@ enum MessagesConversationVerification {
                         throw SQLiteReadTransaction.Failure.invalidText
                     }
                     guard own == 1, service.utf8.elementsEqual("iMessage".utf8) else { continue }
-                    let text = try exactText(row)
+                    let matches = try matchesInitialText(row, initialText)
                     try checkpoint()
-                    guard text.utf8.elementsEqual(initialText.utf8) else { continue }
+                    guard matches else { continue }
                     guard case .integer(1)? = row.values["is_sent"],
                           case .integer(0)? = row.values["error"] else { throw Failure.invalidObservation }
                     let messageGUID = try guid(row.values["guid"])
@@ -104,7 +104,7 @@ enum MessagesConversationVerification {
                     for row in rows where row.values["id"] != .integer(result.messageRowid)
                         && row.values["is_from_me"] == .integer(1) {
                         try checkpoint()
-                        if try exactText(row).utf8.elementsEqual(initialText.utf8) { throw Failure.ambiguous }
+                        if try matchesInitialText(row, initialText) { throw Failure.ambiguous }
                     }
                 }
                 try checkpoint()
@@ -112,7 +112,7 @@ enum MessagesConversationVerification {
             }
     }
 
-    private static func exactText(_ row: SQLiteReader.Row) throws -> String {
+    private static func matchesInitialText(_ row: SQLiteReader.Row, _ initialText: String) throws -> Bool {
         let column: String?
         switch row.values["text_type"] {
         case .text("null"): column = nil
@@ -125,26 +125,27 @@ enum MessagesConversationVerification {
         switch row.values["attributedBody"] {
         case .null:
             guard let column else { throw Failure.invalidObservation }
-            return column
+            return column.utf8.elementsEqual(initialText.utf8)
         case .blob(let bytes):
             let decoded = NativeMessageParts.decode(bytes, requireExactText: true)
             guard let body = decoded.text, decoded.status == .decoded || decoded.status == .noNativeKeys else {
                 throw Failure.invalidObservation
             }
             if let column, !column.utf8.elementsEqual(body.utf8) { throw Failure.invalidObservation }
+            guard body.utf8.elementsEqual(initialText.utf8) else { return false }
             // A creation send is text only. Known attachment parts cannot be
             // accepted just because their body text happens to match.
             if let parts = decoded.nativeParts, parts.contains(where: { $0.attachmentGUID != nil }) {
                 throw Failure.invalidObservation
             }
-            return body
+            return true
         default: throw Failure.invalidObservation
         }
     }
 
     private static func guid(_ value: SQLiteReader.Row.Value?) throws -> String {
         guard case .blob(let bytes)? = value, !bytes.isEmpty, bytes.count <= 512,
-              let guid = String(data: bytes, encoding: .utf8),
+              let guid = MessagesConversationStore.exactUTF8(bytes),
               !guid.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw Failure.invalidObservation
         }
