@@ -696,6 +696,8 @@ JSON output are stable per the versioning policy — breaking changes bump
   attachment message and on its stored plain text when present. Before recording
   success, the parent process rechecks the attachment identity, finished transfer
   state and local file readability.
+  If the deadline expires while checking the attachment’s available actions,
+  retrieval reports `attachment-unverified:eligibility:deadline-expired` before pressing Download.
 
 - Messages uses the app’s language preferences for Reply and Edit action titles,
   the reply transcript label, and composer placeholders.

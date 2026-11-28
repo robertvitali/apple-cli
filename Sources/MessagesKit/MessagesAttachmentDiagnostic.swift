@@ -21,21 +21,37 @@ final class MessagesAttachmentDiagnostic {
         case unavailable = "state-unavailable", failed = "state-failed"
     }
     private(set) var stage: Stage = .initialRead
-    func record(_ stage: Stage) { self.stage = stage }
+    private var eligibilityReadTimedOut = false
+
+    func record(_ stage: Stage) {
+        self.stage = stage
+        eligibilityReadTimedOut = false
+    }
 
     // Successful nested observations restore the caller's stage. A throw retains
     // the innermost failing stage and propagates the original error unchanged.
     func at<T>(_ next: Stage, _ body: () throws -> T) rethrows -> T {
         let previous = stage
-        stage = next
-        let value = try body()
-        stage = previous
-        return value
+        record(next)
+        do {
+            let value = try body()
+            record(previous)
+            return value
+        } catch {
+            // Initial navigation turns a local read deadline into targetDrift.
+            // Keep the cause for the worker's diagnostic and propagate the error.
+            if next == .eligibility, error as? MessagesAXNavigationError == .deadlineExpired {
+                eligibilityReadTimedOut = true
+            }
+            throw error
+        }
     }
 
     func detail(_ error: any Error) -> String {
         let category: Category
         switch error {
+        case MessagesAXNavigationError.targetDrift where stage == .eligibility && eligibilityReadTimedOut:
+            category = .deadline
         case let value as MessagesAXNavigationError:
             category = Category(rawValue: value.rawValue) ?? .other
         case let value as MessagesReactionAXError:

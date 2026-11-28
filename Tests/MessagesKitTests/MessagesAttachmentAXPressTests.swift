@@ -4,13 +4,14 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesAttachmentAXPressTests {
-    @Test(arguments: ["navigation", "actions", "press", "revalidation"])
+    @Test(arguments: ["navigation", "enabled", "actions", "press", "revalidation"])
     func diagnosticPreservesFailureAndPressCount(_ stage: String) throws {
         let fx = AttachmentPressFixture()
         let diagnostic = MessagesAttachmentDiagnostic()
         let secret = "synthetic-private-path-and-message"
         let sentinel = NSError(domain: secret, code: 9)
         if stage == "navigation" { fx.onOpen = { throw sentinel } }
+        if stage == "enabled" { fx.message.onEnabledRead = { throw sentinel } }
         if stage == "actions" { fx.message.pressActions = [] }
         if stage == "press" { fx.message.onPerform = { throw sentinel } }
         var caught = false
@@ -32,6 +33,20 @@ import Testing
         }
         #expect(caught)
         #expect(fx.message.performed == (stage == "press" ? ["AXPress"] : []))
+    }
+
+    @Test(arguments: [false, nil] as [Bool?])
+    func disabledOrUnknownTargetRefusesPress(_ enabled: Bool?) throws {
+        let fx = AttachmentPressFixture()
+        fx.message.enabledValue = enabled
+        let diagnostic = MessagesAttachmentDiagnostic()
+        #expect(throws: MessagesAttachmentAXPress.Failure.pressUnavailable) {
+            try MessagesAttachmentAXPress(driver: fx, isTargetEligible: fx.eligible).perform(
+                messageGUID: "synthetic-message", nativePartIndex: 0, nativePartGUID: nil,
+                deadline: .millisecondsFromNow(5000), diagnostic: diagnostic, validateTarget: { .pending })
+        }
+        #expect(diagnostic.stage == .enabled)
+        #expect(fx.message.performed.isEmpty)
     }
 
     @Test func retainedTargetPressedOnceAfterValidation() throws {
@@ -191,6 +206,7 @@ private final class AttachmentPressFixture: MessagesReactionAXDriving {
 
 private final class AttachmentPressNode: MessagesAXElement {
     var performed: [String] = []
+    var enabledValue: Bool? = true
     var onEnabledRead: (() throws -> Void)?
     var onActionsRead: (() throws -> Void)?
     var onPerform: (() throws -> Void)?
@@ -254,7 +270,7 @@ private final class AttachmentPressNode: MessagesAXElement {
     func focused(deadline: WorkerDeadline) throws -> Bool? { focusValue }
     func enabled(deadline: WorkerDeadline) throws -> Bool? {
         try onEnabledRead?()
-        return true
+        return enabledValue
     }
     func selected(deadline: WorkerDeadline) throws -> Bool? { try checkMessagesAXDeadline(deadline); return isSelected }
     func window(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? {
@@ -407,6 +423,21 @@ private final class AttachmentPressNode: MessagesAXElement {
         #expect(result.detail?.contains(secret) == false)
         let pressed = ["press", "verification-read", "verification-state"].contains(stage)
         #expect(driver.message.performed == (pressed ? ["AXPress"] : []))
+    }
+
+    @Test(arguments: [MessagesAXNavigationError.deadlineExpired, .targetDrift])
+    func eligibilityReadKeepsItsFailureCategory(_ failure: MessagesAXNavigationError) throws {
+        let fx = try fixture(), driver = AttachmentPressFixture()
+        var actionReads = 0
+        driver.message.onActionsRead = {
+            actionReads += 1
+            throw failure
+        }
+        let result = try run(fx, driver: driver)
+        #expect(result.category == .failed)
+        #expect(result.detail == "attachment-unverified:eligibility:\(failure.rawValue)")
+        #expect(actionReads == 1)
+        #expect(driver.message.performed.isEmpty)
     }
 
     @Test(arguments: [MessagesReactionAXError.deadlineExpired, .targetDrift,
