@@ -688,6 +688,9 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `apple messages watch --resume` reports `invalidJournalDigest` before replay
+  when the stored journal digest differs from the computed digest.
+
 - Messages UI actions stop when macOS reports that the session is off the console or login is incomplete.
 
 - `apple messages automation status --text` includes the pending operation ID, type and handoff phase.

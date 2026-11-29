@@ -107,5 +107,34 @@ struct MessageEventWatchIntegrationTests {
     #expect(replay[1]["event"] as? NSDictionary == event)
     let caughtUp = try watch(["--resume", after])
     #expect(caughtUp.compactMap { $0["record_type"] as? String } == ["stream_resumed"])
+
+    let streamID = try MessageEventStreamID(#require(initial[0]["stream_id"] as? String))
+    var journal: OpaquePointer?
+    do {
+      defer { sqlite3_close(journal) }
+      try #require(sqlite3_open_v2(registry.journal(streamID), &journal, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+      let damage = """
+        PRAGMA journal_mode=TRUNCATE;
+        UPDATE meta SET state_digest=zeroblob(32) WHERE id=1 AND state_digest<>zeroblob(32);
+        """
+      try #require(sqlite3_exec(journal, damage, nil, nil, nil) == SQLITE_OK)
+      try #require(sqlite3_changes(journal) == 1)
+    }
+    // This cursor has an event to replay. Integrity failure must precede all output.
+    let resume = try MessagesWatch.parse(["--resume", baseline, "--duration", "1"])
+    let failureURL = root.appendingPathComponent("failed-resume.ndjson")
+    try Data().write(to: failureURL)
+    let failureOutput = try FileHandle(forWritingTo: failureURL)
+    defer { try? failureOutput.close() }
+    #expect(throws: ExitCode(AppleExit.upstream)) {
+      try resume.run(storage: { storage }, output: failureOutput.fileDescriptor)
+    }
+    let lines = try Data(contentsOf: failureURL).split(separator: 10)
+    try #require(lines.count == 1)
+    let envelope = try #require(try JSONSerialization.jsonObject(with: Data(lines[0])) as? [String: Any])
+    #expect(envelope["ok"] as? Bool == false)
+    let error = try #require(envelope["error"] as? [String: Any])
+    #expect(error["type"] as? String == "upstream_error")
+    #expect(error["message"] as? String == "invalidJournalDigest")
   }
 }

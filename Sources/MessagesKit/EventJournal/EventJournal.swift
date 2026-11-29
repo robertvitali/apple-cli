@@ -132,12 +132,12 @@ final class Journal {
     try withCatalog {
       try WriterSchema.begin(db, exclusive: recovering)
     }
-    guard
-      let r = try one(
-        "SELECT format,initialized,stream_id,source_epoch,filter_bytes,filter_digest,generation,head,state_digest FROM meta WHERE id=1"
-      ),
-      try r[8].bytes(32) == digest(db, check, observe: { self.before = $0 })
-    else { throw Bad.store }
+    guard let r = try one(
+      "SELECT format,initialized,stream_id,source_epoch,filter_bytes,filter_digest,generation,head,state_digest FROM meta WHERE id=1"
+    ) else { throw Bad.store }
+    guard try r[8].bytes(32) == digest(db, check, observe: { self.before = $0 }) else {
+      throw MessageEventJournalSchema.IntegrityFailure.invalidDigest
+    }
     meta = try PersistedEventMetadata(
       format: r[0].int(), initialized: r[1].int(), stream: r[2].bytes(), source: r[3].bytes(),
       filterBytes: r[4].bytes(), filterDigest: r[5].bytes(), generation: r[6].int(),
