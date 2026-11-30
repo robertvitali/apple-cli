@@ -1526,8 +1526,8 @@ public struct ChatDB {
             bind = String(try requiredInt(rows[0], "rowid"))
         }
         let membership = """
-            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
-            JOIN message m ON m.ROWID = cmj.message_id
+            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID AND typeof(cmj.chat_id) = 'integer'
+            JOIN message m ON m.ROWID = cmj.message_id AND typeof(cmj.message_id) = 'integer'
             """
         let sql = ChatDB.exactMessageSelect(membershipJoin: membership, schema: schema) + """
 

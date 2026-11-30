@@ -688,6 +688,10 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `messages get` and `messages reaction inspect` require integer chat and message
+  IDs on the same membership row before returning the target message. This
+  prevents a malformed link from exposing a message in another conversation.
+
 - `apple messages watch --resume` reports `invalidJournalDigest` before replay
   when the stored journal digest differs from the computed digest.
 

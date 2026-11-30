@@ -161,6 +161,36 @@ struct ExactReactionInspectTests {
         }
     }
 
+    @Test(arguments: ["'30e-1',70", "3,'7e1'", "3.0,70"], [false, true])
+    func reactionTargetGUIDRequiresAnExactChatEdge(_ endpoints: String, _ hasGenuineEdge: Bool) throws {
+        let fx = try targetFixture()
+        try fx.exec("""
+            CREATE TABLE raw_membership(chat_id, message_id);
+            INSERT INTO raw_membership SELECT chat_id, message_id FROM chat_message_join WHERE message_id != 70;
+            DROP TABLE chat_message_join;
+            ALTER TABLE raw_membership RENAME TO chat_message_join;
+            INSERT INTO chat_message_join VALUES (\(endpoints));
+            """)
+        if hasGenuineEdge { try fx.exec("INSERT INTO chat_message_join VALUES (3,70)") }
+        for includeOtherChat in [false, true] {
+            if includeOtherChat { try fx.exec("INSERT INTO chat_message_join VALUES (1,70)") }
+            var db = try makeDB(fx)
+            for selector in [ChatDB.ExactMessageSelector.rowid(70), .guid("target-guid")] {
+                do {
+                    let result = try db.exactReactionInspect(chat: .rowid(3), message: selector)
+                    #expect(hasGenuineEdge)
+                    #expect(result.message.guid == "target-guid")
+                    #expect(result.current_outgoing.status == "unknown")
+                    #expect(result.evidence.unknown_reasons.contains("target-message-not-distinct-single-chat-member"))
+                    #expect(!result.target.mutation_eligible)
+                } catch let error as AppleError {
+                    #expect(!hasGenuineEdge)
+                    #expect(error.message == "message is not a member of the selected conversation")
+                }
+            }
+        }
+    }
+
     private func targetFixture(multipart: Bool = false, guid: String = "target-guid") throws -> ChatFixture {
         let fx = try ChatFixture()
         try fx.addReactionColumns()
