@@ -23,7 +23,12 @@ final class ChatFixture {
     /// includes them regardless of when the test runs.
     let base: Int64
 
-    init(includeOptionalAttachmentColumns: Bool = true) throws {
+    enum UTF16Encoding: String, Sendable {
+        case littleEndian = "UTF-16le"
+        case bigEndian = "UTF-16be"
+    }
+
+    init(includeOptionalAttachmentColumns: Bool = true, utf16Encoding: UTF16Encoding? = nil) throws {
         let root = try scratch.directory()
         let home = root.appendingPathComponent("home", isDirectory: true)
         let attachmentDir = home.appendingPathComponent("Library/Messages/Attachments/zz",
@@ -41,6 +46,12 @@ final class ChatFixture {
         var db: OpaquePointer?
         guard sqlite3_open(path, &db) == SQLITE_OK else { throw Err.open }
         defer { sqlite3_close(db) }
+
+        if let utf16Encoding {
+            guard sqlite3_exec(db, "PRAGMA encoding='\(utf16Encoding.rawValue)'", nil, nil, nil) == SQLITE_OK else {
+                throw Err.exec("could not set fixture encoding")
+            }
+        }
 
         let optionalAttachmentColumns = includeOptionalAttachmentColumns
             ? ", is_sticker INTEGER, hide_attachment INTEGER"

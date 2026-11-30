@@ -25,7 +25,7 @@ Inspects the current reaction state for one exact Messages target. Supply exactl
 - `--part-index` `<part-index>`
   <br>Native Messages part index to inspect.
 - `--row-limit` `<row-limit>`
-  <br>Maximum reaction rows to inspect (default 512, max 10000).
+  <br>Maximum distinct events used to build reaction history (default 512, max 10000). SQLite may examine more rows.
 
 ## Inherited options
 

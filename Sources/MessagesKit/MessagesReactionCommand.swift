@@ -655,7 +655,7 @@ struct ReactionInspect: ParsableCommand, ReactionTargetOptions {
     @Option(name: .long, help: "Local message ROWID from message.ROWID.") var messageRowid: Int64?
     @Option(name: .long, help: "Message GUID from message.guid.") var messageGuid: String?
     @Option(name: .long, help: "Native Messages part index to inspect.") var partIndex: Int?
-    @Option(name: .long, help: "Maximum reaction rows to inspect (default 512, max 10000).") var rowLimit: Int = 512
+    @Option(name: .long, help: "Maximum distinct events used to build reaction history (default 512, max 10000). SQLite may examine more rows.") var rowLimit: Int = 512
 
     func run() throws { try run(dependencies: .live) }
     func run(dependencies: MessagesCommandDependencies) throws {

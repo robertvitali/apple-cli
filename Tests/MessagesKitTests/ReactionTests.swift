@@ -191,8 +191,9 @@ struct ExactReactionInspectTests {
         }
     }
 
-    private func targetFixture(multipart: Bool = false, guid: String = "target-guid") throws -> ChatFixture {
-        let fx = try ChatFixture()
+    private func targetFixture(multipart: Bool = false, guid: String = "target-guid",
+                               encoding: ChatFixture.UTF16Encoding? = nil) throws -> ChatFixture {
+        let fx = try ChatFixture(utf16Encoding: encoding)
         try fx.addReactionColumns()
         let text = "left right"
         let parts = multipart
@@ -461,6 +462,255 @@ struct ExactReactionInspectTests {
         #expect(!result.target.mutation_eligible)
         #expect(result.current_outgoing.status == "unknown")
         #expect(result.evidence.unknown_reasons.contains("target-message-not-distinct-single-chat-member"))
+    }
+
+    @Test(arguments: ["3.0,100", "3,100.5", "'3suffix',100", "'30e-1',100", "3,x'313030'", "3,'1e2'", "3,'10.0e1'"], [false, true])
+    func malformedEventMembershipNeverEstablishesOutgoingState(_ edge: String, _ keepValidEdge: Bool) throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "seen", associatedGUID: "p:2/target-guid", type: 2000, date: fx.base)
+        // Recreate without affinity so an integral REAL remains distinguishable from INTEGER.
+        try fx.exec("ALTER TABLE chat_message_join RENAME TO original_edges")
+        try fx.exec("CREATE TABLE chat_message_join(chat_id, message_id)")
+        try fx.exec("INSERT INTO chat_message_join SELECT chat_id, message_id FROM original_edges")
+        if !keepValidEdge { try fx.exec("DELETE FROM chat_message_join WHERE message_id=100") }
+        try fx.exec("INSERT INTO chat_message_join VALUES (" + edge + ")")
+        var db = try makeDB(fx)
+        let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        #expect(inspection.evidence.rows_examined == 1)
+        #expect(!inspection.target.mutation_eligible)
+        #expect(inspection.current_outgoing.status == "unknown")
+        #expect(inspection.evidence.unknown_reasons.contains("invalid-reaction-event-membership"))
+    }
+
+    @Test(arguments: ["NULL", "1", "900000000000000000"])
+    func hiddenEventDateCannotDisplaceKnownChatHistory(_ dateSQL: String) throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "outside", associatedGUID: "p:2/target-guid",
+                              type: 2000, date: fx.base, chatRowid: 1)
+        try fx.exec("INSERT INTO chat_message_join VALUES ('3suffix',100)")
+        try fx.exec("UPDATE message SET date=\(dateSQL) WHERE ROWID=100")
+        try fx.insertReaction(rowid: 101, guid: "inside", associatedGUID: "p:2/target-guid",
+                              type: 2000, date: fx.base)
+        var db = try makeDB(fx)
+        let limited = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2, rowLimit: 1)
+        #expect(limited.reactions_by_author.flatMap(\.events).map(\.message_guid) == ["inside"])
+        #expect(limited.evidence.rows_capped)
+        #expect(limited.current_outgoing.status == "unknown")
+        #expect(!limited.target.mutation_eligible)
+        let full = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2, rowLimit: 2)
+        #expect(full.reactions_by_author.flatMap(\.events).map(\.message_guid) == ["inside"])
+        #expect(full.evidence.unknown_reasons.contains("invalid-reaction-event-membership"))
+        #expect(!full.evidence.rows_capped)
+    }
+
+    @Test(arguments: [false, true], [1, 2, 3, 4])
+    func cappedDiagnosticsAreIndependentOfWithheldEventIDs(_ includeVisible: Bool, _ limit: Int) throws {
+        func output(membership: Int64, reference: Int64, both: Int64) throws -> Data {
+            let fx = try targetFixture()
+            let alias = "p:2/target-guid"
+            if includeVisible {
+                try fx.insertReaction(rowid: 101, guid: "visible", associatedGUID: alias,
+                                      type: 2000, date: 100)
+            }
+            try fx.insertReaction(rowid: membership, guid: "membership", associatedGUID: alias,
+                                  type: 2000, date: 100, chatRowid: 1)
+            try fx.insertReaction(rowid: reference, guid: "reference", associatedGUID: alias,
+                                  type: 2000, date: 100)
+            try fx.insertReaction(rowid: both, guid: "both", associatedGUID: alias,
+                                  type: 2000, date: 100)
+            try fx.exec("""
+                INSERT INTO chat_message_join VALUES ('3suffix',\(membership)), ('3suffix',\(both));
+                UPDATE message SET associated_message_guid = CAST(associated_message_guid AS BLOB)
+                WHERE ROWID IN (\(reference),\(both));
+                """)
+            var db = try makeDB(fx)
+            let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2,
+                                                     rowLimit: limit)
+            let eventCount = includeVisible ? 4 : 3
+            let visibleGUIDs = result.reactions_by_author.flatMap(\.events).map(\.message_guid)
+            #expect(visibleGUIDs == (includeVisible ? ["visible"] : []))
+            #expect(result.evidence.rows_examined == min(limit, eventCount))
+            #expect(result.evidence.rows_capped == (limit < eventCount))
+            #expect(result.current_outgoing.status == "unknown")
+            #expect(!result.target.mutation_eligible)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return try encoder.encode(result)
+        }
+        let first = try output(membership: 110, reference: 120, both: 130)
+        #expect(try output(membership: 130, reference: 110, both: 120) == first)
+        #expect(try output(membership: 120, reference: 130, both: 110) == first)
+    }
+
+    @Test(arguments: [false, true], ["'3suffix',100", "3.0,100", "3,1.0e2"])
+    func ambiguousEventLinkRequiresAnExactEdgeToExposeDetails(_ hasSelectedChatEdge: Bool, _ edge: String) throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "event-from-another-chat", associatedGUID: "p:2/target-guid",
+                              type: 2006, isFromMe: 0, handleID: 987, date: fx.base, chatRowid: 1, emoji: "✅")
+        try fx.exec("ALTER TABLE chat_message_join RENAME TO original_edges")
+        try fx.exec("CREATE TABLE chat_message_join(chat_id, message_id)")
+        try fx.exec("INSERT INTO chat_message_join SELECT chat_id, message_id FROM original_edges")
+        try fx.exec("INSERT INTO chat_message_join VALUES (" + edge + ")")
+        if hasSelectedChatEdge { try fx.exec("INSERT INTO chat_message_join VALUES (3,100)") }
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        #expect(result.evidence.rows_examined == 1)
+        #expect(result.evidence.unknown_reasons.contains("invalid-reaction-event-membership"))
+        #expect(result.current_outgoing.status == "unknown")
+        #expect(!result.target.mutation_eligible)
+        let events = result.reactions_by_author.flatMap(\.events)
+        if hasSelectedChatEdge {
+            #expect(events.map(\.message_guid) == ["event-from-another-chat"])
+            #expect(events.first?.reaction.emoji == "✅")
+        } else {
+            #expect(result.reactions_by_author.isEmpty)
+            let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+            #expect(!output.contains("event-from-another-chat"))
+            #expect(!output.contains("✅"))
+        }
+    }
+
+    @Test(arguments: ["INTEGER DEFAULT 70", "INTEGER GENERATED ALWAYS AS (70) VIRTUAL"])
+    func unrelatedUnderscoreRowidColumnPreservesPhysicalEventIDs(_ declaration: String) throws {
+        let fx = try targetFixture()
+        try fx.exec("ALTER TABLE message ADD COLUMN _rowid_ " + declaration)
+        try fx.insertReaction(rowid: 100, guid: "physical-event", associatedGUID: "p:2/target-guid", type: 2000, date: fx.base)
+        var db = try makeDB(fx)
+        let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+        #expect(inspection.reactions_by_author.flatMap(\.events).map(\.message_guid) == ["physical-event"])
+        #expect(inspection.current_outgoing.key == "heart")
+    }
+
+    @Test func generatedRowidCannotAuthorizeAForeignEvent() throws {
+        let fx = try targetFixture()
+        try fx.exec("ALTER TABLE message RENAME COLUMN ROWID TO physical_id")
+        try fx.exec("ALTER TABLE message ADD COLUMN ROWID INTEGER GENERATED ALWAYS AS (70) VIRTUAL")
+        var db = try makeDB(fx)
+        do {
+            _ = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+            Issue.record("An ordinary generated column was accepted as the physical message key")
+        } catch let error as AppleError {
+            #expect(error.message == "Messages database table 'message' has no usable native ROWID")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func numericAssociationRequiresUncertainOutgoingState(_ genuine: Bool) throws {
+        let fx = try targetFixture(guid: "123")
+        try fx.exec("ALTER TABLE message DROP COLUMN associated_message_guid")
+        try fx.exec("ALTER TABLE message ADD COLUMN associated_message_guid NUMERIC")
+        try fx.insertReaction(rowid: 100, guid: "numeric-event", associatedGUID: "123", type: 2000, date: fx.base,
+                              chatRowid: genuine ? 3 : 1)
+        if !genuine { try fx.exec("INSERT INTO chat_message_join VALUES ('3suffix',100)") }
+        var db = try makeDB(fx)
+        let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+        #expect(inspection.evidence.rows_examined == 1)
+        #expect(inspection.evidence.unknown_reasons.contains("invalid-reaction-event-reference") == genuine)
+        #expect(inspection.current_outgoing.status == "unknown")
+        #expect(!inspection.target.mutation_eligible)
+        #expect(inspection.reactions_by_author.isEmpty)
+    }
+
+    @Test(arguments: ["", "BLOB", "NUMERIC"], [false, true])
+    func nonTextAssociationDetectionIsIndependentOfColumnAffinity(_ declaration: String, _ matches: Bool) throws {
+        let fx = try targetFixture(guid: "123")
+        try fx.exec("ALTER TABLE message DROP COLUMN associated_message_guid")
+        try fx.exec("ALTER TABLE message ADD COLUMN associated_message_guid " + declaration)
+        try fx.insertReaction(rowid: 100, guid: "private-event", associatedGUID: "unused",
+                              type: 2001, date: fx.base)
+        let numericID = matches ? 123 : 124
+        for (expression, storage) in [("\(numericID)", "integer"),
+                                      ("CAST('p:2/\(numericID)' AS BLOB)", "blob")] {
+            try fx.exec("UPDATE message SET associated_message_guid=\(expression) WHERE ROWID=100")
+            let reader = try SQLiteReader(path: fx.path)
+            let value = try reader.rows("SELECT typeof(associated_message_guid) AS storage FROM message WHERE ROWID=100")
+            #expect(value.first?.text("storage") == storage)
+            var db = try makeDB(fx)
+            let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+            #expect(inspection.evidence.rows_examined == (matches ? 1 : 0))
+            #expect(inspection.current_outgoing.status == (matches ? "unknown" : "absent"))
+            #expect(inspection.target.mutation_eligible == !matches)
+            #expect(inspection.evidence.unknown_reasons.contains("invalid-reaction-event-reference") == matches)
+            #expect(inspection.reactions_by_author.isEmpty)
+        }
+    }
+
+    @Test(arguments: [nil, .littleEndian, .bigEndian] as [ChatFixture.UTF16Encoding?])
+    func binaryNumericAndCaseSensitiveReactionReferences(_ encoding: ChatFixture.UTF16Encoding?) throws {
+        let fx = try targetFixture(guid: "1235E-1", encoding: encoding)
+        let store = try SQLiteReader(path: fx.path)
+        let actualEncoding = try store.rows("PRAGMA encoding").first?.text("encoding")
+        try #require(actualEncoding == (encoding?.rawValue ?? "UTF-8"))
+        try fx.exec("ALTER TABLE message DROP COLUMN associated_message_guid")
+        try fx.exec("ALTER TABLE message ADD COLUMN associated_message_guid BLOB COLLATE NOCASE")
+        try fx.insertReaction(rowid: 100, guid: "fixture-event", associatedGUID: "unused",
+                              type: 2001, date: fx.base)
+        let evidence: [(String, String, Bool)] = [
+            ("123.5", "real", true), ("124.5", "real", false),
+            ("X'703A322F31323335452D31'", "blob", true),
+            ("X'703A322F31323335652D31'", "blob", false),
+            ("CAST('p:2/1235E-1' AS BLOB)", "blob", true),
+            ("'p:2/1235e-1'", "text", false)
+        ]
+        for (expression, storage, matches) in evidence {
+            try fx.exec("UPDATE message SET associated_message_guid=\(expression) WHERE ROWID=100")
+            let reader = try SQLiteReader(path: fx.path)
+            let row = try reader.rows("SELECT typeof(associated_message_guid) AS storage FROM message WHERE ROWID=100")
+            #expect(row.first?.text("storage") == storage)
+            var db = try makeDB(fx)
+            let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+            #expect(inspection.evidence.rows_examined == (matches ? 1 : 0))
+            #expect(inspection.target.mutation_eligible == !matches)
+            #expect(inspection.current_outgoing.status == (matches ? "unknown" : "absent"))
+            #expect(inspection.reactions_by_author.isEmpty)
+        }
+        try fx.exec("UPDATE message SET associated_message_guid='p:2/1235E-1' WHERE ROWID=100")
+        var db = try makeDB(fx)
+        let exact = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+        #expect(exact.target.mutation_eligible)
+        #expect(exact.reactions_by_author.flatMap(\.events).map(\.message_guid) == ["fixture-event"])
+    }
+
+    @Test(arguments: ["70.25", "'70suffix'", "'7e1'", "X'3730'", "71.25", "71"])
+    func ambiguousTargetMembershipPreventsMutation(_ storedKey: String) throws {
+        let fx = try targetFixture()
+        try fx.exec("INSERT INTO chat_message_join VALUES (1, " + storedKey + ")")
+        var db = try makeDB(fx)
+        let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+        let ambiguous = storedKey != "71.25" && storedKey != "71"
+        #expect(inspection.target.mutation_eligible == !ambiguous)
+        #expect(inspection.current_outgoing.status == (ambiguous ? "unknown" : "absent"))
+        #expect(inspection.evidence.unknown_reasons.contains("target-message-not-distinct-single-chat-member") == ambiguous)
+    }
+
+    @Test(arguments: [
+        "(1,CAST(X'3730FF' AS TEXT))", "(CAST(X'31FF' AS TEXT),70)",
+        "(1,CAST(X'3730' || zeroblob(4096) AS BLOB))",
+        "(CAST(X'31' || zeroblob(4096) AS BLOB),70)"
+    ])
+    func malformedTargetKeysYieldUncertaintyWithoutDecodingPayloads(_ edge: String) throws {
+        let fx = try targetFixture()
+        try fx.exec("INSERT INTO chat_message_join VALUES " + edge)
+        var db = try makeDB(fx)
+        let inspection = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70))
+        #expect(inspection.current_outgoing.status == "unknown")
+        #expect(!inspection.target.mutation_eligible)
+        #expect(inspection.evidence.unknown_reasons.contains("target-message-not-distinct-single-chat-member"))
+        #expect(inspection.reactions_by_author.isEmpty)
+    }
+
+    @Test func duplicateLinksCountOnceAtTheReactionRowLimit() throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "first", associatedGUID: "p:2/target-guid", type: 2000, date: fx.base)
+        try fx.insertReaction(rowid: 101, guid: "second", associatedGUID: "p:2/target-guid", type: 2001, date: fx.base + 1)
+        try fx.exec("INSERT INTO chat_message_join VALUES (3,100), (3,100), (3,101)")
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2, rowLimit: 2)
+        #expect(result.evidence.rows_examined == 2)
+        #expect(!result.evidence.rows_capped)
+        #expect(result.reactions_by_author.flatMap(\.events).map(\.message_guid) == ["first", "second"])
+        #expect(result.current_outgoing.key == "like")
+        #expect(result.target.mutation_eligible)
     }
 
     @Test func rowLimitPlusOneMakesPartialFoldUnknown() throws {

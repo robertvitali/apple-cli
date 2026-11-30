@@ -695,6 +695,17 @@ JSON output are stable per the versioning policy — breaking changes bump
 - `apple messages watch --resume` reports `invalidJournalDigest` before replay
   when the stored journal digest differs from the computed digest.
 
+- Reaction inspection counts each linked Tapback once, even when its conversation
+  link is duplicated. A malformed link to the selected message or a matching
+  reaction makes the outgoing state uncertain.
+  A matching nontext message reference makes the outgoing state unknown and
+  prevents adding or removing a reaction. Only an exact conversation link and
+  a case-sensitive text reference can expose event details, including in
+  databases configured for case-insensitive comparisons.
+  Withheld events count toward the row limit even when omitted from author
+  history. SQLite may examine more conversation links, so even a small
+  result can take longer on large histories.
+
 - Messages UI actions stop when macOS reports that the session is off the console or login is incomplete.
 
 - `apple messages automation status --text` includes the pending operation ID, type and handoff phase.

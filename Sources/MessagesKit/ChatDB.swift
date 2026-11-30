@@ -2262,7 +2262,11 @@ public struct ChatDB {
         } else if !membership.single {
             unknownReasons.append("target-message-not-distinct-single-chat-member")
         }
-        let targetUncertain = !chatGUIDSafe || !chatGUIDUnique || !guidUnique || !aliasOwnershipUnique || !membership.single || membership.capped
+        let malformedEventMembership = visibleRows.contains { $0.values["exact_keys"] != .integer(1) }
+        if malformedEventMembership { unknownReasons.append("invalid-reaction-event-membership") }
+        let malformedEventReference = visibleRows.contains { $0.values["reference_is_text"] == .integer(0) }
+        if malformedEventReference { unknownReasons.append("invalid-reaction-event-reference") }
+        let targetUncertain = malformedEventReference || malformedEventMembership || !chatGUIDSafe || !chatGUIDUnique || !guidUnique || !aliasOwnershipUnique || !membership.single || membership.capped
             || provenPart == nil || capped
         let authorStates = foldReactions(rows: visibleRows, selectedAliases: aliases.selected,
                                          bareAliases: aliases.bare, targetUncertain: targetUncertain,
@@ -2589,23 +2593,78 @@ public struct ChatDB {
                               hasCustomEmoji: Bool) throws -> [SQLiteReader.Row] {
         guard !aliases.isEmpty else { return [] }
         let placeholders = aliases.indices.map { "?\($0 + 2)" }.joined(separator: ", ")
+        // SQLite casts bound text to the database encoding. Legacy binary references
+        // may instead carry UTF-8 bytes, even in a UTF-16 database.
+        let encodedWidth = try reader.rows("SELECT length(CAST('A' AS BLOB)) AS width").first?.int("width")
+        guard encodedWidth == 1 || encodedWidth == 2 else {
+            throw AppleError.upstream("Messages database text encoding is unavailable")
+        }
+        let nativeBlobs = aliases.indices.map { "CAST(?\($0 + 2) AS BLOB)" }.joined(separator: ", ")
+        var binaryMatch = "reaction.associated_message_guid IN (\(nativeBlobs))"
+        var binds = [String(chatRowid)] + aliases
+        if encodedWidth == 2 {
+            let utf8Keys = aliases.indices.map { "?\(binds.count + $0 + 1)" }.joined(separator: ", ")
+            let longest = aliases.map { $0.utf8.count }.max() ?? 0
+            // hex() need only inspect blobs small enough to equal a requested alias.
+            binaryMatch += """
+                 OR CASE WHEN length(reaction.associated_message_guid) <= \(longest)
+                         THEN hex(reaction.associated_message_guid) IN (\(utf8Keys)) ELSE 0 END
+                """
+            let digits = Array("0123456789ABCDEF".utf8)
+            for alias in aliases {
+                var encoded: [UInt8] = []
+                encoded.reserveCapacity(alias.utf8.count * 2)
+                for byte in alias.utf8 {
+                    encoded.append(digits[Int(byte >> 4)])
+                    encoded.append(digits[Int(byte & 15)])
+                }
+                binds.append(String(decoding: encoded, as: UTF8.self))
+            }
+        }
         let customEmojiSQL = hasCustomEmoji ? "m.associated_message_emoji" : "NULL"
+        // Group per physical event before the row limit. A malformed link can make
+        // the fold uncertain, but only an exact integer link authorizes event details.
+        let exactEdge = "typeof(cmj.chat_id)='integer' AND typeof(cmj.message_id)='integer'"
+        // Compare the stored reference by its actual type, independent of column
+        // affinity. A numeric or binary match can establish uncertainty only.
+        let disclosable = "membership.has_exact_edge AND typeof(m.associated_message_guid)='text'"
+        // Visible events retain date/ID order. At a cutoff, only public diagnostic
+        // classes determine which kinds of withheld evidence make the prefix.
         let sql = """
-            SELECT m.ROWID AS rowid, m.guid AS message_guid,
-                   m.associated_message_guid AS associated_message_guid,
-                   m.associated_message_type AS associated_message_type,
-                   \(customEmojiSQL) AS associated_message_emoji,
-                   m.is_from_me AS is_from_me, m.handle_id AS handle_id, m.date AS raw_date,
-                   \(ChatDB.normalizedSecondsSQL) AS normalized_seconds,
-                   \(ChatDB.normalizedNanosecondsSQL) AS normalized_nanoseconds
-            FROM chat_message_join cmj
-            JOIN message m ON m.ROWID = cmj.message_id
-            WHERE cmj.chat_id = CAST(?1 AS INTEGER)
-              AND m.associated_message_guid IN (\(placeholders))
-            ORDER BY normalized_seconds, normalized_nanoseconds, m.ROWID
+            SELECT m.ROWID AS rowid, membership.exact_keys,
+                   CASE WHEN \(disclosable) THEN 0
+                        WHEN NOT membership.has_exact_edge THEN 1
+                        WHEN NOT membership.exact_keys THEN 2
+                        ELSE 3 END AS evidence_order,
+                   CASE WHEN membership.has_exact_edge THEN typeof(m.associated_message_guid)='text' END AS reference_is_text,
+                   CASE WHEN \(disclosable) THEN m.guid END AS message_guid,
+                   CASE WHEN \(disclosable) THEN m.associated_message_guid END AS associated_message_guid,
+                   CASE WHEN \(disclosable) THEN m.associated_message_type END AS associated_message_type,
+                   CASE WHEN \(disclosable) THEN \(customEmojiSQL) END AS associated_message_emoji,
+                   CASE WHEN \(disclosable) THEN m.is_from_me END AS is_from_me,
+                   CASE WHEN \(disclosable) THEN m.handle_id END AS handle_id,
+                   CASE WHEN \(disclosable) THEN m.date END AS raw_date,
+                   CASE WHEN \(disclosable) THEN \(ChatDB.normalizedSecondsSQL) END AS normalized_seconds,
+                   CASE WHEN \(disclosable) THEN \(ChatDB.normalizedNanosecondsSQL) END AS normalized_nanoseconds
+            FROM (
+                SELECT reaction.ROWID AS event_id,
+                       min(\(exactEdge)) AS exact_keys, max(\(exactEdge)) AS has_exact_edge
+                FROM chat_message_join cmj
+                JOIN message reaction ON reaction.ROWID = cmj.message_id
+                    OR (typeof(cmj.message_id) != 'integer' AND reaction.ROWID = CAST(cmj.message_id AS INTEGER))
+                WHERE \(MessagesNativeTargetLookup.membershipPredicate(column: "cmj.chat_id", id: chatRowid))
+                  AND CASE WHEN typeof(reaction.associated_message_guid) IN ('integer','real')
+                      THEN CAST(reaction.associated_message_guid AS NUMERIC) IN (\(placeholders))
+                      WHEN typeof(reaction.associated_message_guid)='blob' THEN (\(binaryMatch))
+                      ELSE CAST(reaction.associated_message_guid AS TEXT) COLLATE BINARY IN (\(placeholders))
+                  END
+                GROUP BY reaction.ROWID
+            ) membership
+            JOIN message m ON m.ROWID = membership.event_id
+            ORDER BY evidence_order, normalized_seconds, normalized_nanoseconds, m.ROWID
             LIMIT \(rowLimit + 1)
             """
-        return try reader.rows(sql, [String(chatRowid)] + aliases)
+        return try reader.rows(sql, binds)
     }
 
     private func foldReactions(rows: [SQLiteReader.Row], selectedAliases: Set<String>, bareAliases: Set<String>,
@@ -2827,12 +2886,12 @@ public struct ChatDB {
     }
 
     private func exactSingleChatMembership(messageRowid: Int64, chatRowid: Int64) throws -> (single: Bool, capped: Bool) {
-        // Numeric parameter casts preserve matches even without column affinity;
-        // leave stored membership values untouched for the validation below.
+        // Retain ambiguous numeric matches so validation can reject malformed links.
         let rows = try reader.rows("""
-            SELECT chat_id, message_id
+            SELECT CASE WHEN typeof(chat_id)='integer' THEN chat_id END AS chat_id,
+                   CASE WHEN typeof(message_id)='integer' THEN message_id END AS message_id
             FROM chat_message_join
-            WHERE message_id = CAST(?1 AS INTEGER)
+            WHERE \(MessagesNativeTargetLookup.membershipPredicate(column: "message_id", id: messageRowid))
             LIMIT 10001
             """, [String(messageRowid)])
         if rows.count > 10_000 { return (false, true) }

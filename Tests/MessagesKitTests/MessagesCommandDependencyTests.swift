@@ -1863,6 +1863,78 @@ struct MessagesCommandDependencyTests {
         #expect(!launched.value)
     }
 
+    @Test(arguments: ["edge", "NUMERIC", "BLOB", "untyped"], [false, true])
+    func malformedReactionHistoryRefusesBeforeWorker(_ declaration: String, _ remove: Bool) throws {
+        let fx = try ChatFixture()
+        try fx.addReactionColumns()
+        try fx.insertReactionTarget(rowid: 70, guid: "123")
+        let numericReference = declaration != "edge"
+        if numericReference {
+            try fx.exec("ALTER TABLE message DROP COLUMN associated_message_guid")
+            let affinity = declaration == "untyped" ? "" : declaration
+            try fx.exec("ALTER TABLE message ADD COLUMN associated_message_guid " + affinity)
+        }
+        try fx.insertReaction(rowid: 100, guid: "seen", associatedGUID: numericReference ? "123" : "p:2/123",
+                              type: 2001, date: fx.base, chatRowid: numericReference ? 3 : 1)
+        if numericReference { try fx.exec("UPDATE message SET associated_message_guid=123 WHERE ROWID=100") }
+        if !numericReference { try fx.exec("INSERT INTO chat_message_join VALUES ('3suffix',100)") }
+        let launched = LockedBox(false)
+        let deps = reactionDependencies(fx, launchObservedWorker: { _ in
+            launched.withLock { $0 = true }
+            return .timedOut
+        })
+        let selector = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2"]
+        let inspection = try payload(from: captureStdout {
+            try ReactionInspect.parse(selector).run(dependencies: deps)
+        })
+        let evidence = try #require(inspection["evidence"] as? [String: Any])
+        let reason = numericReference ? "invalid-reaction-event-reference" : "invalid-reaction-event-membership"
+        #expect(evidence["unknown_reasons"] as? [String] == [reason])
+        let args = selector + ["--reaction", "like", "--test-mode", "--execute"]
+        let result = try captureCommand {
+            if remove { try ReactionRemove.parse(args).run(dependencies: deps) }
+            else { try ReactionSet.parse(args).run(dependencies: deps) }
+        }
+        #expect(result.exitCode == AppleExit.usage)
+        let error = try errorPayload(from: result.stdout)
+        #expect(error["message"] as? String == "message reaction target is not mutation-eligible")
+        #expect(!launched.value)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func reactionPreflightRefusesHistoryThatChangesAfterResolution(_ remove: Bool, _ targetLink: Bool) throws {
+        let fx = try ChatFixture()
+        try fx.addReactionColumns()
+        try fx.insertReactionTarget(rowid: 70, guid: "reaction-target")
+        try fx.insertReaction(rowid: 100, guid: "outside-event", associatedGUID: "p:2/reaction-target",
+                              type: 2001, date: fx.base, chatRowid: 1)
+        let path = fx.path
+        let refused = LockedBox(false)
+        let deps = reactionDependencies(fx, launchObservedWorker: { action in
+            let resolved = try action.resolve()
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            guard case .requiresMutation = try action.preflight(resolved, context) else {
+                throw ReactionTestFailure("clean history should permit handoff")
+            }
+            let edge = targetLink ? "(1, 70.25)" : "('3suffix', 100)"
+            try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES " + edge)
+            do {
+                _ = try action.preflight(resolved, context)
+                Issue.record("changed reaction history permitted handoff")
+            } catch {
+                refused.withLock { $0 = String(describing: error) == "target-drift" }
+            }
+            return .requestNotSent("synthetic preflight check")
+        })
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
+                    "--reaction", "like", "--test-mode", "--execute"]
+        _ = try captureCommand {
+            if remove { try ReactionRemove.parse(args).run(dependencies: deps) }
+            else { try ReactionSet.parse(args).run(dependencies: deps) }
+        }
+        #expect(refused.value)
+    }
+
     @Test func reactionSetDryRunDoesNotLaunchObservedWorkerOrCreateJournal() throws {
         let fx = try ChatFixture()
         try fx.addReactionColumns()
