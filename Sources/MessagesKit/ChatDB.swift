@@ -2596,7 +2596,7 @@ public struct ChatDB {
         // SQLite casts bound text to the database encoding. Legacy binary references
         // may instead carry UTF-8 bytes, even in a UTF-16 database.
         let encodedWidth = try reader.rows("SELECT length(CAST('A' AS BLOB)) AS width").first?.int("width")
-        guard encodedWidth == 1 || encodedWidth == 2 else {
+        guard let encodedWidth, encodedWidth == 1 || encodedWidth == 2 else {
             throw AppleError.upstream("Messages database text encoding is unavailable")
         }
         let nativeBlobs = aliases.indices.map { "CAST(?\($0 + 2) AS BLOB)" }.joined(separator: ", ")
@@ -2621,7 +2621,14 @@ public struct ChatDB {
                 binds.append(String(decoding: encoded, as: UTF8.self))
             }
         }
-        let customEmojiSQL = hasCustomEmoji ? "m.associated_message_emoji" : "NULL"
+        // Keep malformed text local to its event. A UTF-16 code unit can take
+        // twice the storage of its UTF-8 equivalent; enforce the UTF-8 limit
+        // again after strict decoding.
+        let customEmojiSQL = hasCustomEmoji ? """
+            CASE WHEN typeof(m.associated_message_emoji) = 'text'
+                      AND length(CAST(m.associated_message_emoji AS BLOB)) <= \(Self.maximumStoredEmojiEvidenceBytes * Int(encodedWidth))
+                 THEN CAST(m.associated_message_emoji AS BLOB) END
+            """ : "NULL"
         // Group per physical event before the row limit. A malformed link can make
         // the fold uncertain, but only an exact integer link authorizes event details.
         let exactEdge = "typeof(cmj.chat_id)='integer' AND typeof(cmj.message_id)='integer'"
@@ -2641,6 +2648,7 @@ public struct ChatDB {
                    CASE WHEN \(disclosable) THEN m.associated_message_guid END AS associated_message_guid,
                    CASE WHEN \(disclosable) THEN m.associated_message_type END AS associated_message_type,
                    CASE WHEN \(disclosable) THEN \(customEmojiSQL) END AS associated_message_emoji,
+                   \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS emoji_encoding,
                    CASE WHEN \(disclosable) THEN m.is_from_me END AS is_from_me,
                    CASE WHEN \(disclosable) THEN m.handle_id END AS handle_id,
                    CASE WHEN \(disclosable) THEN m.date END AS raw_date,
@@ -2690,12 +2698,7 @@ public struct ChatDB {
             } else {
                 rawType = nil
             }
-            let customEmoji: String?
-            if case .text(let value)? = row.values["associated_message_emoji"] {
-                customEmoji = value
-            } else {
-                customEmoji = nil
-            }
+            let customEmoji = Self.reactionEmoji(in: row, rawType: rawType)
             let mapped = rawType.flatMap {
                 reactionValue(type: $0, emoji: customEmoji, hasCustomEmoji: hasCustomEmoji)
             } ?? (action: "unknown", value: ExactReactionValue(
@@ -2833,6 +2836,17 @@ public struct ChatDB {
 
     // The longest supported sequence is a technologist with a skin-tone modifier.
     static let maximumStoredCustomEmojiBytes = 15
+
+    private static let maximumStoredEmojiEvidenceBytes = 256
+
+    private static func reactionEmoji(in row: SQLiteReader.Row, rawType: Int64?) -> String? {
+        guard let bytes = row.data("associated_message_emoji"),
+              let encoding = try? MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["emoji_encoding"]) else { return nil }
+        let text = encoding == .utf8 ? storedReactionEmoji(bytes) : try? encoding.exactText(.blob(bytes))
+        let limit = (rawType == 2006 || rawType == 3006) ? maximumStoredCustomEmojiBytes : maximumStoredEmojiEvidenceBytes
+        guard let text, text.utf8.count <= limit else { return nil }
+        return text
+    }
 
     static func storedReactionEmoji(_ bytes: Data) -> String? {
         let value = String(decoding: bytes, as: UTF8.self)

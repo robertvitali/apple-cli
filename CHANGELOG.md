@@ -695,6 +695,10 @@ JSON output are stable per the versioning policy — breaking changes bump
 - `apple messages watch --resume` reports `invalidJournalDigest` before replay
   when the stored journal digest differs from the computed digest.
 
+- `apple messages reaction inspect` keeps neighboring reactions visible when
+  a custom emoji is malformed. For unknown reaction types it preserves valid
+  emoji evidence up to 256 UTF-8 bytes and returns `null` for larger values,
+  including when the Messages database uses UTF-16.
 - Reaction inspection counts each linked Tapback once, even when its conversation
   link is duplicated. A malformed link to the selected message or a matching
   reaction makes the outgoing state uncertain.

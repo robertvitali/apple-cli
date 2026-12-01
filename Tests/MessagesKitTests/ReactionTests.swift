@@ -713,6 +713,71 @@ struct ExactReactionInspectTests {
         #expect(result.target.mutation_eligible)
     }
 
+    @Test(arguments: [nil, .littleEndian, .bigEndian] as [ChatFixture.UTF16Encoding?])
+    func unknownEmojiEvidenceHasTheSameUTF8BudgetInEveryStore(_ encoding: ChatFixture.UTF16Encoding?) throws {
+        let fx = try targetFixture(encoding: encoding)
+        let family = "👨‍👩‍👧‍👦"
+        let atLimit = String(repeating: "界", count: 85) + "x"
+        #expect(atLimit.utf8.count == 256)
+        let asciiAtLimit = String(repeating: "a", count: 256)
+        let values = [family, atLimit, atLimit + "x", asciiAtLimit, asciiAtLimit + "x"]
+        for (i, value) in values.enumerated() {
+            try fx.insertReaction(rowid: Int64(100 + i), guid: "unknown-\(i)", associatedGUID: "p:2/target-guid",
+                                  type: 9999, date: fx.base + Int64(i), emoji: value)
+        }
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        let events = result.reactions_by_author.flatMap(\.events)
+        #expect(events.map { $0.reaction.emoji } == [family, atLimit, nil, asciiAtLimit, nil])
+        #expect(events.allSatisfy { !$0.reaction.supported })
+        #expect(result.current_outgoing.status == "unknown")
+    }
+
+    @Test func unknownReactionPreservesLeadingUTF8BOMInEmojiEvidence() throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "bom", associatedGUID: "p:2/target-guid",
+                              type: 9999, date: fx.base)
+        try fx.exec("UPDATE message SET associated_message_emoji = CAST(X'EFBBBF78' AS TEXT) WHERE ROWID=100")
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        let emoji = try #require(result.reactions_by_author.first?.events.first?.reaction.emoji)
+        #expect(Array(emoji.utf8) == [0xEF, 0xBB, 0xBF, 0x78])
+        #expect(!result.target.mutation_eligible)
+    }
+
+    @Test func leadingUTF8BOMDoesNotMakeACustomReactionEligible() throws {
+        let fx = try targetFixture()
+        try fx.insertReaction(rowid: 100, guid: "custom-bom", associatedGUID: "p:2/target-guid",
+                              type: 2006, date: fx.base)
+        try fx.exec("UPDATE message SET associated_message_emoji = CAST(X'EFBBBFF09F9180' AS TEXT) WHERE ROWID=100")
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        let events = result.reactions_by_author.flatMap(\.events)
+        #expect(events.map(\.rowid) == [100])
+        let reaction = try #require(events.first?.reaction)
+        #expect(reaction.key == "custom:unknown")
+        #expect(!reaction.supported)
+        #expect(reaction.emoji == nil)
+        #expect(result.current_outgoing.status == "unknown")
+        #expect(!result.target.mutation_eligible)
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func invalidUTF16EmojiPreservesNeighboringStandardEvent(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try targetFixture(encoding: encoding)
+        try fx.insertReaction(rowid: 100, guid: "broken", associatedGUID: "p:2/target-guid", type: 2006, date: fx.base)
+        let surrogate = encoding == .littleEndian ? "00D8" : "D800"
+        try fx.exec("UPDATE message SET associated_message_emoji=CAST(X'" + surrogate + "' AS TEXT) WHERE ROWID=100")
+        try fx.insertReaction(rowid: 101, guid: "standard", associatedGUID: "p:2/target-guid", type: 2001, date: fx.base + 1)
+        var db = try makeDB(fx)
+        let result = try db.exactReactionInspect(chat: .rowid(3), message: .rowid(70), partIndex: 2)
+        #expect(result.evidence.rows_examined == 2)
+        let events = try #require(result.reactions_by_author.first?.events)
+        #expect(events.map(\.rowid) == [100, 101])
+        #expect(!events[0].reaction.supported)
+        #expect(events[1].reaction.key == "like")
+    }
+
     @Test func rowLimitPlusOneMakesPartialFoldUnknown() throws {
         let fx = try targetFixture()
         try fx.insertReaction(rowid: 100, guid: "add", associatedGUID: "p:2/target-guid",
