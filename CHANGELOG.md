@@ -20,6 +20,9 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- Read a single Messages thread by conversation GUID, root message GUID, and native part with `apple messages reply read`.
+  Pages include reply text and attachment GUIDs.
+
 - `apple messages automation activity-status` reads pending typing operations alongside existing Messages automation operations.
   Upgrade readers before enabling a typing writer. Downgrade only after
   `activity-status` shows no pending typing operation.

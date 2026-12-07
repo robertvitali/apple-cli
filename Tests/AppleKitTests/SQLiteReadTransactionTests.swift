@@ -236,6 +236,42 @@ struct SQLiteReadTransactionTests {
                                     "i": .integer(7), "r": .real(1.5)])
     }
 
+    @Test func binaryBindingsRetainStorageTypeAndConsumeTheBindingBudget() throws {
+        let (url, writer) = try database()
+        defer { sqlite3_close(writer) }
+        let direct = try SQLiteReader(path: ":memory:")
+        let query = "SELECT ?1 AS value, ?2 AS bytes"
+        let text = "sam\0ple"
+        for bytes in [Data(), Data([0, 255, 0])] {
+            let expected: [String: SQLiteReader.Row.Value] = ["value": .text(text), "bytes": .blob(bytes)]
+            let directRows = try direct.rows(query, [text], trailingBlob: bytes)
+            #expect(directRows.first?.values == expected)
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous, isCancelled: { false }) { scope in
+                let rows = try scope.observationRows(query, [text], trailingBlob: bytes)
+                #expect(rows.first?.values == expected)
+            }
+        }
+        #expect(throws: SQLiteReader.DBError.self) {
+            try direct.rows(query, [], trailingBlob: Data())
+        }
+        for (textCount, blobCount) in [(65_535, 1), (65_535, 2)] {
+            let run = {
+                try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous) { scope in
+                    _ = try scope.observationRows("SELECT 1 WHERE ?1 IS NOT NULL AND ?2 IS NOT NULL",
+                        [String(repeating: "s", count: textCount)], trailingBlob: Data(count: blobCount))
+                }
+            }
+            if textCount + blobCount == 65_536 { try run() }
+            else { #expect(throws: Failure.invalidBindings) { try run() } }
+        }
+        let limits = SQLiteReadTransaction.Limits(timeout: 5, rows: 100, bytes: 8192, valueBytes: 256)
+        #expect(throws: SQLiteReadTransaction.Failure.invalidBindings) {
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: limits, isCancelled: { false }) { scope in
+                _ = try scope.observationRows("SELECT ?1", [], trailingBlob: Data(count: 257))
+            }
+        }
+    }
+
     @Test(arguments: ["UTF-8", "UTF-16le", "UTF-16be"])
     func textBudgetsUseConvertedByteLength(_ encoding: String) throws {
         let url = try scratch.directory().appendingPathComponent("encoded.sqlite")

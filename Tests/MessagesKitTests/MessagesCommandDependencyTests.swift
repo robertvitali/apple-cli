@@ -227,6 +227,785 @@ struct MessagesCommandDependencyTests {
         chat = try ChatFixture()
     }
 
+    @Test(arguments: [nil, ChatFixture.UTF16Encoding.littleEndian, .bigEndian] as [ChatFixture.UTF16Encoding?],
+          ["root-native", "root-utf8", "part-native", "part-utf8", "rich-part-utf8", "integer-part", "real-part"])
+    func threadReadRefusesMalformedLinkOnlyInRequestedThread(encoding: ChatFixture.UTF16Encoding?, malformed: String) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        func read() throws -> (stdout: String, stderr: String, exitCode: Int32?) {
+            try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        }
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "child", chatRowid: 1, parentGUID: "root", parentPart: "2")
+        switch malformed {
+        case "root-native": try fx.exec("UPDATE message SET thread_originator_guid=CAST('root' AS BLOB) WHERE ROWID=80")
+        case "root-utf8": try fx.exec("UPDATE message SET thread_originator_guid=x'726f6f74' WHERE ROWID=80")
+        case "part-native": try fx.exec("UPDATE message SET thread_originator_part=CAST('2:0:1' AS BLOB) WHERE ROWID=80")
+        case "integer-part": try fx.exec("UPDATE message SET thread_originator_part=2 WHERE ROWID=80")
+        case "real-part": try fx.exec("UPDATE message SET thread_originator_part=2.0 WHERE ROWID=80")
+        case "part-utf8": try fx.exec("UPDATE message SET thread_originator_part=x'32' WHERE ROWID=80")
+        default: try fx.exec("UPDATE message SET thread_originator_part=x'323a303a31' WHERE ROWID=80")
+        }
+        let malformedPage = try read()
+        #expect(malformedPage.exitCode != nil)
+        #expect(!malformedPage.stdout.contains("\"replies\""))
+        try fx.exec("UPDATE chat_message_join SET chat_id=4 WHERE message_id=80")
+        #expect(try read().exitCode == nil)
+        try fx.exec("UPDATE chat_message_join SET chat_id=1 WHERE message_id=80; UPDATE message SET thread_originator_part='20' WHERE ROWID=80")
+        #expect(try read().exitCode == nil)
+    }
+
+    @Test func threadReadRejectsMalformedLookaheadWhenFollowingTheCursor() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 79, guid: "valid", text: "first", chatRowid: 1, parentGUID: "root")
+        try fx.insertReplyResult(rowid: 80, guid: "malformed", text: "private", chatRowid: 1, parentGUID: "root")
+        try fx.exec("UPDATE message SET thread_originator_part=x'32' WHERE ROWID=80")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2", "--limit", "1"]
+        let deps = replyDependencies(fx)
+        let first = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        let page = try payload(from: first.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["valid"])
+        let cursor = try #require(page["next_after_rowid"] as? Int)
+        #expect(cursor == 79)
+        let next = try captureCommand {
+            try ReplyRead.parse(args + ["--after-rowid", String(cursor)]).run(dependencies: deps)
+        }
+        #expect(next.exitCode != nil)
+        #expect(next.stdout.contains("invalid storage type"))
+        #expect(!next.stdout.contains("private"))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian], ["native", "utf8"])
+    func threadReadRefusesBinaryRootAlias(encoding: ChatFixture.UTF16Encoding, storage: String) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        #expect(try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }.exitCode == nil)
+        let alias = storage == "native" ? "CAST('root' AS BLOB)" : "x'726f6f74'"
+        try fx.exec("INSERT INTO message(ROWID, guid) VALUES(90, \(alias))")
+        let refused = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        #expect(refused.exitCode != nil)
+        #expect(!refused.stdout.contains("\"replies\""))
+    }
+
+    @Test(arguments: ["chat", "attachment"], [
+        (ChatFixture.UTF16Encoding.littleEndian, "native"), (.littleEndian, "utf8"), (.littleEndian, "integer"),
+        (.bigEndian, "native"), (.bigEndian, "utf8"), (.bigEndian, "integer")
+    ])
+    func threadReadChecksChatAndFileAliases(table: String, variation: (ChatFixture.UTF16Encoding, String)) throws {
+        let (encoding, storage) = variation
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "fixture", chatRowid: 1, parentGUID: "root")
+        try fx.exec("""
+            ALTER TABLE \(table) RENAME COLUMN guid TO original_guid;
+            ALTER TABLE \(table) ADD COLUMN guid;
+            UPDATE \(table) SET guid=original_guid;
+            """)
+        let chatGUID = table == "chat" ? "12" : "iMessage;+;chat999"
+        if table == "chat" {
+            try fx.exec("UPDATE chat SET guid='12' WHERE ROWID=1")
+        } else {
+            try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(900,'12'); INSERT INTO message_attachment_join VALUES(80,900)")
+        }
+        let args = ["--chat-guid", chatGUID, "--root-guid", "root", "--part-index", "2"]
+        let deps = replyDependencies(fx)
+        #expect(try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }.exitCode == nil)
+        let alias: String
+        switch storage {
+        case "native": alias = "CAST('12' AS BLOB)"
+        case "utf8": alias = "x'3132'"
+        default: alias = "12"
+        }
+        try fx.exec("INSERT INTO \(table)(ROWID,guid) VALUES(901,\(alias))")
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        #expect(result.exitCode != nil)
+        #expect(!result.stdout.contains("\"replies\""))
+    }
+
+    @Test(arguments: ["integer", "real", "overfull"])
+    func threadReadChecksNumericRootAliasesOnUntypedColumns(_ scenario: String) throws {
+        let fx = try ChatFixture()
+        let key = scenario == "integer" ? "12" : "1.0"
+        try fx.insertReplyTarget(rowid: 70, guid: key, chatRowid: 1)
+        try fx.exec("""
+            ALTER TABLE message RENAME COLUMN guid TO original_guid;
+            ALTER TABLE message ADD COLUMN guid;
+            UPDATE message SET guid=original_guid;
+            CREATE INDEX message_guid_lookup ON message(guid);
+            """)
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", key, "--part-index", "2"]
+        #expect(try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }.exitCode == nil)
+        if scenario == "overfull" {
+            // Nearby REALs fall within the bounded search interval without spelling "1.0".
+            try fx.exec("""
+                WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<33)
+                INSERT INTO message(ROWID, guid) SELECT 100+n, 1.0000000000005 FROM ids;
+                """)
+        } else {
+            try fx.exec("INSERT INTO message(ROWID, guid) VALUES(90, \(key))")
+        }
+        let refused = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        #expect(refused.exitCode != nil)
+        if scenario == "overfull" {
+            #expect((refused.stderr + refused.stdout).contains("numeric candidate limit"))
+        }
+        #expect(!refused.stdout.contains("\"replies\""))
+    }
+
+    @Test(arguments: ["12", "1.0"])
+    func threadReadRefusesNumericParentWithMatchingSpelling(_ key: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: key, chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "child", chatRowid: 1, parentGUID: key)
+        try fx.exec("UPDATE message SET thread_originator_guid=\(key) WHERE ROWID=80")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", key, "--part-index", "2"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        #expect(result.exitCode != nil)
+        #expect(result.stdout.contains("invalid storage type"))
+    }
+
+    @Test(arguments: [false, true])
+    func threadReadComparesNumericParentsUsingTheirStoredSpelling(exactSpelling: Bool) throws {
+        let root = exactSpelling ? "1" : "01"
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: root, chatRowid: 1)
+        try fx.exec("""
+            ALTER TABLE message RENAME COLUMN thread_originator_guid TO original_parent;
+            ALTER TABLE message ADD COLUMN thread_originator_guid NUMERIC;
+            """)
+        try fx.insertReplyResult(rowid: 80, guid: "neighbor", text: "elsewhere", chatRowid: 1, parentGUID: "1")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", root, "--part-index", "2", "--limit", "1"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        if exactSpelling {
+            #expect(result.exitCode != nil)
+            #expect(result.stdout.contains("invalid storage type"))
+            return
+        }
+        let page = try payload(from: result.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.isEmpty == true)
+        #expect(page["next_after_rowid"] == nil)
+    }
+
+    @Test func threadReadRefusesAnExhaustedJoinBudgetEvenForOneReply() throws {
+        let fx = try ChatFixture(utf16Encoding: .littleEndian)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "reply", chatRowid: 1, parentGUID: "root")
+        let dependencies = replyDependencies(fx)
+        func page() throws -> ThreadReadPage {
+            try dependencies.withReplyDatabase(book: AddressBook(), deadline: .millisecondsFromNow(5_000)) { db in
+                try db.readReplyThread(chatGUID: "iMessage;+;chat999", rootGUID: "root", part: 2, after: 0, limit: 1)
+            }
+        }
+        #expect(try page().replies.map(\.message_guid) == ["child"])
+        // All added keys spell 999 in UTF-8, unrelated to the requested message.
+        try fx.exec("""
+            WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<16385)
+            INSERT INTO chat_message_join(chat_id,message_id) SELECT 3,x'393939' FROM seq
+            """)
+        #expect(throws: SQLiteReadTransaction.Failure.rowLimit) { try page() }
+    }
+
+    @Test func threadReadRejectsInvalidBoundsBeforeOpeningTheStore() throws {
+        var deps = MessagesCommandDependencies.fixture()
+        deps.replyDatabaseLocation = { _ in
+            Issue.record("invalid page arguments opened the message store")
+            throw AppleError.upstream("test store unavailable")
+        }
+        for (part, after, limit) in [(2, 0, 0), (2, 0, 101), (-1, 0, 1), (2, -1, 1), (Int(Int32.max) + 1, 0, 1)] {
+            let result = try captureCommand {
+                try ReplyRead.parse(["--chat-guid", "chat", "--root-guid", "root", "--part-index=\(part)",
+                                     "--after-rowid=\(after)", "--limit=\(limit)"]).run(dependencies: deps)
+            }
+            #expect(result.exitCode != nil)
+            #expect(result.stdout.contains("invalid reply thread page or part"))
+        }
+    }
+
+    @Test func threadReadDistinguishesEmptyRootLinksAndOpaqueReplySuffixes() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "child", chatRowid: 1, parentGUID: "root")
+        try fx.exec("UPDATE message SET thread_originator_part='2:\u{0301}' WHERE ROWID=80")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        for (guid, part, isRoot) in [("NULL", "''", true), ("''", "NULL", true), ("''", "''", true),
+                                     ("'parent'", "''", false), ("''", "'2'", false), ("x''", "NULL", false)] {
+            try fx.exec("UPDATE message SET thread_originator_guid=\(guid), thread_originator_part=\(part) WHERE ROWID=70")
+            let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+            if isRoot {
+                let payload = try payload(from: result.stdout)
+                #expect((payload["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["child"])
+            } else {
+                #expect(result.exitCode != nil && !result.stdout.contains("\"replies\""))
+            }
+        }
+
+        // The combining-mark suffix must also survive lookahead and continuation.
+        try fx.exec("UPDATE message SET thread_originator_guid=NULL, thread_originator_part=NULL WHERE ROWID=70")
+        try fx.insertReplyResult(rowid: 79, guid: "first", text: "first", chatRowid: 1, parentGUID: "root")
+        let pageArgs = args + ["--limit", "1"]
+        let first = try captureCommand { try ReplyRead.parse(pageArgs).run(dependencies: replyDependencies(fx)) }
+        let firstPage = try payload(from: first.stdout)
+        #expect(firstPage["next_after_rowid"] as? Int == 79)
+        let next = try captureCommand {
+            try ReplyRead.parse(pageArgs + ["--after-rowid", "79"]).run(dependencies: replyDependencies(fx))
+        }
+        let lastPage = try payload(from: next.stdout)
+        #expect((lastPage["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["child"])
+        #expect(lastPage["next_after_rowid"] == nil)
+    }
+
+    @Test func threadReadDistinguishesMissingSelectorsFromAmbiguousOwnership() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        func read(chat: String, root: String) throws -> (stdout: String, stderr: String, exitCode: Int32?) {
+            try captureCommand {
+                try ReplyRead.parse(["--chat-guid", chat, "--root-guid", root, "--part-index", "2"])
+                    .run(dependencies: replyDependencies(fx))
+            }
+        }
+        for (chat, root) in [("missing-chat", "root"), ("iMessage;+;chat999", "missing-root")] {
+            let result = try read(chat: chat, root: root)
+            #expect(result.exitCode == AppleExit.notFound)
+            #expect(try errorPayload(from: result.stdout)["type"] as? String == AppleErrorType.notFound)
+        }
+        try fx.exec("INSERT INTO message(ROWID,guid) VALUES(71, 'root')")
+        let ambiguous = try read(chat: "iMessage;+;chat999", root: "root")
+        #expect(ambiguous.exitCode == AppleExit.usage)
+        #expect(try errorPayload(from: ambiguous.stdout)["type"] as? String == AppleErrorType.validation)
+    }
+
+    @Test func threadReadMatchesTheCallersExactChatGUIDBytes() throws {
+        let fx = try ChatFixture()
+        let stored = " caf\u{e9} "
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.exec("UPDATE chat SET guid='\(stored)' WHERE ROWID=1")
+        func read(_ chat: String) throws -> (stdout: String, stderr: String, exitCode: Int32?) {
+            try captureCommand {
+                try ReplyRead.parse(["--chat-guid", chat, "--root-guid", "root", "--part-index", "2"])
+                    .run(dependencies: replyDependencies(fx))
+            }
+        }
+        let valid = try payload(from: read(stored).stdout)
+        let guid = try #require(valid["chat_guid"] as? String)
+        #expect(guid.utf8.elementsEqual(stored.utf8))
+        for other in [" cafe\u{301} ", "caf\u{e9}"] {
+            let result = try read(other)
+            #expect(result.exitCode == AppleExit.notFound)
+            #expect(!result.stdout.contains("\"replies\""))
+        }
+    }
+
+    @Test func threadReadKeepsDifferentUTF8SpellingsSeparate() throws {
+        let fx = try ChatFixture()
+        let root = "caf\u{e9}"
+        let other = "cafe\u{301}"
+        try fx.insertReplyTarget(rowid: 70, guid: root, chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "wanted", text: "wanted", chatRowid: 1, parentGUID: root)
+        try fx.insertReplyResult(rowid: 81, guid: other, text: "neighbor", chatRowid: 1, parentGUID: other)
+        let result = try captureCommand {
+            try ReplyRead.parse(["--chat-guid", "iMessage;+;chat999", "--root-guid", root, "--part-index", "2"])
+                .run(dependencies: replyDependencies(fx))
+        }
+        let page = try payload(from: result.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["wanted"])
+    }
+
+    @Test(arguments: [50, 100], [false, true])
+    func threadReadPaginatesSparseIndexedHistory(pageSize: Int, hasFiles: Bool) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.exec("""
+            CREATE INDEX origin_lookup ON message(thread_originator_guid);
+            CREATE INDEX message_lookup ON message(guid);
+            CREATE INDEX chat_membership ON chat_message_join(message_id,chat_id);
+            CREATE INDEX file_lookup ON attachment(guid);
+            CREATE INDEX message_files ON message_attachment_join(message_id);
+            CREATE INDEX file_owners ON message_attachment_join(attachment_id);
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<30000)
+            INSERT INTO message(ROWID,guid,thread_originator_guid,thread_originator_part)
+            SELECT 1000+n, 'other-'||n, 'other-root-'||(n%100), '2' FROM ids;
+            INSERT INTO chat_message_join SELECT 4,ROWID FROM message WHERE ROWID>1000;
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<=\(pageSize))
+            INSERT INTO message(ROWID,guid,text,is_from_me,handle_id,service,date,error,thread_originator_guid,thread_originator_part)
+            SELECT 40000+n,'reply-'||n,'fixture',1,1,'iMessage',n,0,'root','2' FROM ids;
+            INSERT INTO chat_message_join SELECT 1,ROWID FROM message WHERE ROWID>40000;
+
+            """)
+        if hasFiles {
+            try fx.exec("""
+                INSERT INTO attachment(ROWID,guid) SELECT ROWID,'file-'||ROWID FROM message WHERE ROWID>40000;
+                INSERT INTO message_attachment_join SELECT ROWID,ROWID FROM message WHERE ROWID>40000;
+                """)
+            for offset in 1...(pageSize + 1) {
+                let id = Int64(40000 + offset)
+                let range = NSRange(location: 0, length: 7)
+                let body = commandNativeArchive("fixture", [(commandNativePartKey, NSNumber(value: 0), range),
+                                                           (commandNativeFileKey, "file-\(id)", range)])
+                try replaceReplyAttributedBody(path: fx.path, rowid: id, body: body)
+            }
+        }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2", "--limit", String(pageSize)]
+        let deps = replyDependencies(fx)
+        let first = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        let page = try payload(from: first.stdout)
+        let replies = try #require(page["replies"] as? [[String: Any]])
+        #expect(replies.count == pageSize)
+        #expect(replies.last?["attachment_guids"] as? [String] == (hasFiles ? ["file-\(40000 + pageSize)"] : []))
+        let cursor = try #require(page["next_after_rowid"] as? Int)
+        #expect(cursor == 40000 + pageSize)
+        let next = try captureCommand { try ReplyRead.parse(args + ["--after-rowid", String(cursor)]).run(dependencies: deps) }
+        let rest = try payload(from: next.stdout)
+        #expect((rest["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["reply-\(pageSize + 1)"])
+        #expect(rest["next_after_rowid"] == nil)
+    }
+
+    @Test(arguments: ["neighbor-display", "handle-rowid", "handle-address"])
+    func threadReadIgnoresUnusedSenderMetadata(_ scenario: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "incoming", text: "reply", chatRowid: 1, parentGUID: "root", isFromMe: 0)
+        try fx.exec("""
+            INSERT INTO handle(ROWID,id,service) VALUES(99,'sender@example.org','iMessage');
+            INSERT INTO chat_handle_join(chat_id,handle_id) VALUES(4,99);
+            UPDATE chat SET display_name=CAST(x'80' AS TEXT) WHERE ROWID=4;
+            UPDATE message SET handle_id=99 WHERE ROWID=80;
+            """)
+        if scenario == "handle-rowid" {
+            try fx.exec("UPDATE message SET handle_id=CAST(x'80' AS TEXT) WHERE ROWID=80")
+        } else if scenario == "handle-address" {
+            try fx.exec("UPDATE handle SET id=CAST(x'80' AS TEXT) WHERE ROWID=99")
+        }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        let page = try payload(from: result.stdout)
+        let replies = try #require(page["replies"] as? [[String: Any]])
+        #expect(replies.count == 1)
+        #expect(replies.first?["body"] as? String == "reply")
+        #expect(replies.first?["is_from_me"] as? Bool == false)
+    }
+
+    @Test func threadReadUsesOnlyThreadColumnsAndVerifiedFileEdges() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "file", chatRowid: 1, parentGUID: "root", isFromMe: 0)
+        try fx.exec("""
+            DROP TABLE chat_handle_join;
+            DROP TABLE handle;
+            UPDATE chat SET display_name=CAST(x'80' AS TEXT), chat_identifier=CAST(x'81' AS TEXT) WHERE ROWID=1;
+            UPDATE message SET handle_id=CAST(x'82' AS TEXT), service=zeroblob(16777217) WHERE ROWID=80;
+            INSERT INTO attachment(ROWID,guid,transfer_name,filename) VALUES(900,'file',CAST(x'84' AS TEXT),CAST(x'85' AS TEXT));
+            INSERT INTO message_attachment_join VALUES(80,900);
+            """)
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        let page = try payload(from: result.stdout)
+        let child = try #require((page["replies"] as? [[String: Any]])?.first)
+        #expect(child["message_guid"] as? String == "child")
+        #expect(child["join_only_attachment_guids"] as? [String] == ["file"])
+    }
+
+    @Test(arguments: [Int64(78), 80], [false, true])
+    func threadReadExcludesNonmatchingUTF16LEPrefixBeforePaging(neighborID: Int64, storedAsText: Bool) throws {
+        let fx = try ChatFixture(utf16Encoding: .littleEndian)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 79, guid: "wanted", text: "wanted", chatRowid: 1, parentGUID: "root")
+        try fx.insertReplyResult(rowid: neighborID, guid: "neighbor", text: "elsewhere", chatRowid: 1, parentGUID: "root")
+        let stored = storedAsText ? "CAST(x'32003a01' AS TEXT)" : "x'32003a01'"
+        try fx.exec("UPDATE message SET thread_originator_part=\(stored) WHERE ROWID=\(neighborID)")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2", "--limit", "1"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        let page = try payload(from: result.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == ["wanted"])
+        #expect(page["next_after_rowid"] == nil)
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian],
+          ["message-id", "chat-id", "competing-chat", "file-message", "file-owner"])
+    func threadReadDetectsUTF8DecimalBlobEdgesInUTF16Stores(encoding: ChatFixture.UTF16Encoding, scenario: String) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "private reply", chatRowid: 1, parentGUID: "root")
+        try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(900,'test-file'); INSERT INTO message_attachment_join VALUES(80,900)")
+        switch scenario {
+        case "message-id": try fx.exec("UPDATE chat_message_join SET message_id=x'3830' WHERE message_id=80")
+        case "chat-id": try fx.exec("UPDATE chat_message_join SET chat_id=x'31' WHERE message_id=80")
+        case "competing-chat": try fx.exec("INSERT INTO chat_message_join VALUES(4,x'3830')")
+        case "file-message": try fx.exec("UPDATE message_attachment_join SET message_id=x'3830' WHERE message_id=80")
+        default: try fx.exec("INSERT INTO message_attachment_join VALUES(5,x'393030')")
+        }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        #expect(result.exitCode != nil)
+        #expect(!result.stdout.contains("private reply"))
+        #expect(!result.stdout.contains("\"replies\""))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding?.none, .littleEndian, .bigEndian],
+          ["padded-message", "signed-file", "space-prefix", "different-id"])
+    func threadReadChecksAlternateDecimalBlobJoinKeys(encoding: ChatFixture.UTF16Encoding?, scenario: String) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "child body", chatRowid: 1, parentGUID: "root")
+        try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(900,'file'); INSERT INTO message_attachment_join VALUES(80,900)")
+        switch scenario {
+        case "padded-message": try fx.exec("INSERT INTO chat_message_join VALUES(4,x'303830')") // 080
+        case "signed-file": try fx.exec("INSERT INTO message_attachment_join VALUES(4,x'2b30393030')") // +0900
+        case "space-prefix": try fx.exec("INSERT INTO message_attachment_join VALUES(x'092030383078',9001)") // TAB SPACE 080x
+        default: try fx.exec("INSERT INTO chat_message_join VALUES(4,x'303831')") // 081
+        }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        if scenario == "different-id" {
+            let page = try payload(from: result.stdout)
+            #expect((page["replies"] as? [[String: Any]])?.first?["message_guid"] as? String == "child")
+        } else {
+            #expect(result.exitCode != nil)
+            #expect(!result.stdout.contains("child body"))
+        }
+    }
+
+    @Test func threadReadPreservesPartOrderAndRangesWithManyNativeIndices() throws {
+        let indices = Array((0..<128).reversed())
+        let text = String(repeating: "x", count: 2 * indices.count)
+        let attributes = (indices + indices).enumerated().map { offset, index in
+            (commandNativePartKey, NSNumber(value: index), NSRange(location: offset, length: 1))
+        }
+        let archive = commandNativeArchive(text, attributes)
+        let parts = try #require(NativeMessageParts.decode(archive, requireExactText: true).nativeParts)
+        #expect(parts.map(\.index) == indices)
+        for (offset, part) in parts.enumerated() {
+            #expect(part.utf16Ranges.map(\.location) == [offset, offset + indices.count])
+            #expect(part.utf16Ranges.map(\.length) == [1, 1])
+        }
+    }
+
+    @Test(arguments: ["missing", "null", "dangling", "zero", "two-other-chats", "valid-neighbor"])
+    func threadReadDistinguishesMissingOwnershipFromAnUnrelatedChat(scenario: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "valid", text: "first", chatRowid: 1, parentGUID: "root")
+        try fx.insertReplyResult(rowid: 81, guid: "candidate", text: "unverified body", chatRowid: 4, parentGUID: "root")
+        switch scenario {
+        case "missing": try fx.exec("DELETE FROM chat_message_join WHERE message_id=81")
+        case "null": try fx.exec("UPDATE chat_message_join SET chat_id=NULL WHERE message_id=81")
+        case "dangling": try fx.exec("UPDATE chat_message_join SET chat_id=9999 WHERE message_id=81")
+        case "zero": try fx.exec("UPDATE chat_message_join SET chat_id=0 WHERE message_id=81")
+        case "two-other-chats": try fx.exec("INSERT INTO chat_message_join VALUES(3,81)")
+        default: break
+        }
+        let deps = replyDependencies(fx)
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2", "--limit", "1"]
+        let first = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        let page = try payload(from: first.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.first?["message_guid"] as? String == "valid")
+        let next = try captureCommand { try ReplyRead.parse(args + ["--after-rowid", "80"]).run(dependencies: deps) }
+        if scenario == "valid-neighbor" {
+            #expect(page["next_after_rowid"] == nil)
+            let end = try payload(from: next.stdout)
+            #expect((end["replies"] as? [[String: Any]])?.isEmpty == true)
+        } else {
+            #expect(page["next_after_rowid"] as? Int == 80)
+            #expect(next.exitCode != nil)
+            #expect(!next.stdout.contains("\"replies\""))
+        }
+        #expect(!next.stdout.contains("unverified body"))
+    }
+
+    @Test func threadReadSkipsFullBatchesFromNeighboringChatsBeforeReturningACursor() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.exec("""
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<75)
+            INSERT INTO message(ROWID,guid,thread_originator_guid,thread_originator_part)
+            SELECT 100+n,'neighbor-'||n,'root','2' FROM ids;
+            INSERT INTO chat_message_join SELECT 4,ROWID FROM message WHERE ROWID>100;
+            """)
+        try fx.insertReplyResult(rowid: 200, guid: "first", text: "first", chatRowid: 1, parentGUID: "root")
+        try fx.insertReplyResult(rowid: 201, guid: "second", text: "second", chatRowid: 1, parentGUID: "root")
+        let deps = replyDependencies(fx)
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2", "--limit", "1"]
+        let first = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        let page = try payload(from: first.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.first?["message_guid"] as? String == "first")
+        #expect(page["next_after_rowid"] as? Int == 200)
+        let second = try captureCommand { try ReplyRead.parse(args + ["--after-rowid", "200"]).run(dependencies: deps) }
+        let end = try payload(from: second.stdout)
+        #expect((end["replies"] as? [[String: Any]])?.first?["message_guid"] as? String == "second")
+        #expect(end["next_after_rowid"] == nil)
+    }
+
+    @Test func threadReadsNeutralizeTerminalControlsOnlyInText() throws {
+        let fx = try ChatFixture()
+        let label = "fixture\u{1B}[31m"
+        let multiline = label + "\niMessage;+;fabricated\nReply imposter\r\nContinue with --after-rowid 999"
+        try fx.insertReplyTarget(rowid: 70, guid: "test-root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "test-reply", text: multiline, chatRowid: 1, parentGUID: "test-root")
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let args = ["--chat-guid", "iMessage;+;chat999", "--root-guid", "test-root", "--part-index", "2"]
+        let text = try captureStdout { try ReplyRead.parse(args + ["--text"]).run(dependencies: deps) }
+        #expect(text.contains("fixture^[[31m") && !text.contains("\u{1B}"))
+        #expect(text.contains("\n    Reply imposter\n    Continue with --after-rowid 999"))
+        let output = try captureStdout { try ReplyRead.parse(args).run(dependencies: deps) }
+        let page = try payload(from: output)
+        #expect((page["replies"] as? [[String: Any]])?.first?["body"] as? String == multiline)
+    }
+
+    @Test(arguments: [false, true])
+    func readExactThreadReturnsOnlySelectedChatRootAndPart(group: Bool) throws {
+        let fx = try ChatFixture()
+        let chat: Int64 = group ? 1 : 3
+        let guid = group ? "iMessage;+;chat999" : "iMessage;-;+12125550100"
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: chat)
+        for (id, value, conversation, parent, part) in [
+            (Int64(80), "first", chat, "root", "2:0:1"), (81, "second", chat, "root", "2"),
+            (82, "different-part", chat, "root", "20"), (83, "different-chat", Int64(4), "root", "2"),
+            (84, "different-root", chat, "another", "2")
+        ] {
+            try fx.insertReplyResult(rowid: id, guid: value, text: value, chatRowid: conversation,
+                                     parentGUID: parent, parentPart: part)
+        }
+        let deps = replyDependencies(fx) { _ in Issue.record("read attempted to launch a worker"); return .timedOut }
+        let args = ["--chat-guid", guid, "--root-guid", "root", "--part-index", "2", "--limit", "1"]
+        let first = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        #expect(first.exitCode == nil, Comment(rawValue: first.stdout))
+        let page = try payload(from: first.stdout)
+        #expect((page["root"] as? [String: Any])?["body"] as? String == "target")
+        #expect((page["replies"] as? [[String: Any]])?.compactMap { $0["body"] as? String } == ["first"])
+        #expect(page["next_after_rowid"] as? Int == 80)
+        let second = try captureCommand { try ReplyRead.parse(args + ["--after-rowid","80"]).run(dependencies: deps) }
+        #expect(second.exitCode == nil)
+        let rest = try payload(from: second.stdout)
+        #expect((rest["replies"] as? [[String: Any]])?.compactMap { $0["body"] as? String } == ["second"])
+        #expect(rest["next_after_rowid"] == nil)
+        try fx.exec("INSERT INTO chat_message_join VALUES (4, 80)")
+        let shared = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+        #expect(shared.exitCode != nil)
+        #expect(!shared.stdout.contains("\"body\""))
+    }
+
+    @Test(arguments: ["valid", "wrong-root", "wrong-child", "extra-root-edge", "neighbor-file", "absent-archive", "unsupported-archive", "extra-child-edge", "missing-child-edge", "text-edge", "dangling", "shared", "duplicate-guid", "multiple-root-parts", "multiple-reply-parts"])
+    func threadReadProvesRootAndReplyAttachmentMembership(_ scenario: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "child", text: "reply", chatRowid: 1, parentGUID: "root")
+        let rootText = "apple-cli-test target"
+        let range = commandReactionRange(rootText, "target")
+        let fileRange = scenario == "neighbor-file" ? commandReactionRange(rootText, "apple-cli-test ") : range
+        var rootAttributes: [(NSAttributedString.Key, Any, NSRange)] = [(commandNativePartKey, NSNumber(value: 2), range)]
+        if scenario == "neighbor-file" {
+            rootAttributes.append((commandNativePartKey, NSNumber(value: 1), fileRange))
+        }
+        if scenario != "extra-root-edge" {
+            rootAttributes.append((commandNativeFileKey, scenario == "wrong-root" ? "child-file" : "root-file", fileRange))
+        }
+        if scenario == "multiple-root-parts" {
+            let other = commandReactionRange(rootText, "apple-cli-test ")
+            rootAttributes += [(commandNativePartKey, NSNumber(value: 1), other), (commandNativeFileKey, "root-file", other)]
+        }
+        let rootBody = commandNativeArchive(rootText, rootAttributes)
+        try replaceReplyAttributedBody(path: fx.path, rowid: 70, body: rootBody)
+        let childRange = NSRange(location: 0, length: 5)
+        let childBody = commandNativeArchive("reply", [
+            (commandNativePartKey, NSNumber(value: 0), childRange),
+            (commandNativeFileKey, scenario == "wrong-child" ? "root-file" : "child-file", childRange),
+        ])
+        try replaceReplyAttributedBody(path: fx.path, rowid: 80, body: childBody)
+        try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(900,'root-file'),(901,'child-file')")
+        try fx.exec("ALTER TABLE message_attachment_join RENAME TO old_join; CREATE TABLE message_attachment_join(message_id, attachment_id); INSERT INTO message_attachment_join SELECT * FROM old_join")
+        try fx.exec("INSERT INTO message_attachment_join VALUES(70,900)")
+        if scenario == "valid" {
+            try fx.exec("UPDATE message SET text=NULL WHERE ROWID=80")
+        } else if scenario == "neighbor-file" {
+            try fx.exec("UPDATE message SET text='stored reply' WHERE ROWID=80")
+        }
+        switch scenario {
+        case "absent-archive":
+            try fx.exec("UPDATE message SET attributedBody=NULL, text=NULL WHERE ROWID=80; INSERT INTO message_attachment_join VALUES(80,901)")
+        case "multiple-reply-parts":
+            let archive = commandNativeArchive("reply", [
+                (commandNativePartKey, NSNumber(value: 0), NSRange(location: 0, length: 2)),
+                (commandNativePartKey, NSNumber(value: 1), NSRange(location: 2, length: 3)),
+                (commandNativeFileKey, "child-file", childRange)
+            ])
+            try replaceReplyAttributedBody(path: fx.path, rowid: 80, body: archive)
+            try fx.exec("INSERT INTO message_attachment_join VALUES(80,901)")
+        case "unsupported-archive":
+            let conflicted = commandNativeArchive("reply", [
+                (commandNativePartKey, NSNumber(value: 0), childRange),
+                (commandNativeFileKey, "root-file", childRange),
+                (NSAttributedString.Key("metadata"), ["one", "two"] as NSArray, childRange)
+            ])
+            try replaceReplyAttributedBody(path: fx.path, rowid: 80, body: conflicted)
+            try fx.exec("INSERT INTO message_attachment_join VALUES(80,901)")
+        case "missing-child-edge": break
+        case "extra-child-edge": try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(902,'extra-child-file'); INSERT INTO message_attachment_join VALUES(80,901),(80,902)")
+        case "text-edge": try fx.exec("INSERT INTO message_attachment_join VALUES('80',901)")
+        case "dangling": try fx.exec("INSERT INTO message_attachment_join VALUES(80,999)")
+        case "shared": try fx.exec("INSERT INTO message_attachment_join VALUES(80,901),(5,901)")
+        case "duplicate-guid": try fx.exec("INSERT INTO message_attachment_join VALUES(80,901); INSERT INTO attachment(ROWID,guid) VALUES(902,'child-file')")
+        default: try fx.exec("INSERT INTO message_attachment_join VALUES(80,901)")
+        }
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let result = try captureCommand {
+            try ReplyRead.parse(["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]).run(dependencies: deps)
+        }
+        if ["valid", "absent-archive", "neighbor-file"].contains(scenario) {
+            if scenario == "neighbor-file" {
+                try fx.exec("UPDATE attachment SET filename='~/reply-probe.txt' WHERE ROWID IN (900,901)")
+                var db = try ChatDB(path: fx.path, book: AddressBook(contacts: [:]), copyToTemp: false,
+                                    homeDirectoryForTilde: fx.homePath)
+                var probes = 0
+                db.beforeAttachmentPathProbe = { probes += 1 }
+                _ = try db.readReplyThread(chatGUID: "iMessage;+;chat999", rootGUID: "root", part: 2, after: 0, limit: 10)
+                #expect(probes == 0)
+                _ = try db.exactGet(chat: .rowid(1), message: .rowid(70))
+                #expect(probes == 1)
+            }
+            let page = try payload(from: result.stdout)
+            let expectedRootFiles = scenario == "neighbor-file" ? [] : ["root-file"]
+            #expect((page["root"] as? [String: Any])?["attachment_guids"] as? [String] == expectedRootFiles)
+            let child = try #require((page["replies"] as? [[String: Any]])?.first)
+            let expectedBody = ["valid": "reply", "neighbor-file": "stored reply", "absent-archive": ""]
+            #expect(child["body"] as? String == expectedBody[scenario])
+            #expect(child["attachment_guids"] as? [String] == (scenario == "absent-archive" ? [] : ["child-file"]))
+            #expect(child["join_only_attachment_guids"] as? [String] == (scenario == "absent-archive" ? ["child-file"] : nil))
+        } else {
+            #expect(result.exitCode != nil && !result.stdout.contains("\"attachment_guids\""))
+        }
+    }
+
+    @Test func threadReadRefusesWrongChatBeforeExaminingRootFiles() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 3)
+        try fx.exec("INSERT INTO message_attachment_join VALUES(70,999)")
+        let result = try captureCommand {
+            try ReplyRead.parse(["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"])
+                .run(dependencies: replyDependencies(fx))
+        }
+        #expect(result.exitCode != nil)
+        #expect(result.stdout.contains("must belong to exactly one conversation"))
+        #expect(!result.stdout.contains("attachment"))
+    }
+
+    @Test(arguments: [0, 2])
+    func threadReadAssemblesOnlyTheChosenPartsDisjointRanges(index: Int) throws {
+        let fx = try ChatFixture()
+        try fx.insertNestedReplyTarget()
+        let text = "aaa BBB ccc"
+        let archive = commandNativeArchive(text, [
+            (commandNativePartKey, NSNumber(value: index), commandReactionRange(text, "aaa")),
+            (commandNativePartKey, NSNumber(value: 1), commandReactionRange(text, " BBB ")),
+            (commandNativePartKey, NSNumber(value: index), commandReactionRange(text, "ccc"))
+        ])
+        try replaceReplyAttributedBody(path: fx.path, rowid: 70, body: archive)
+        try fx.exec("UPDATE message SET thread_originator_part='\(index):0' WHERE ROWID=71")
+        let args = ["--chat-guid", "iMessage;-;+12125550100", "--root-guid", "reply-root", "--part-index", String(index)]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        let page = try payload(from: result.stdout)
+        #expect(result.exitCode == nil)
+        #expect((page["root"] as? [String: Any])?["body"] as? String == "aaaccc")
+        #expect((page["replies"] as? [[String: Any]])?.first?["message_guid"] as? String == "reply-selected")
+    }
+
+    @Test func threadReadRefusesIndexZeroSharedWithUnindexedText() throws {
+        let fx = try ChatFixture()
+        try fx.insertNestedReplyTarget()
+        let root = "visible unindexed"
+        let archive = commandNativeArchive(root, [(commandNativePartKey, NSNumber(value: 0), commandReactionRange(root, "visible"))])
+        try replaceReplyAttributedBody(path: fx.path, rowid: 70, body: archive)
+        try fx.exec("UPDATE message SET thread_originator_part='0:0' WHERE ROWID=71")
+        let args = ["--chat-guid", "iMessage;-;+12125550100", "--root-guid", "reply-root", "--part-index", "0"]
+        let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: replyDependencies(fx)) }
+        #expect(result.exitCode != nil)
+        #expect(result.stdout.contains("root part could not be identified"))
+        #expect(!result.stdout.contains("visible") && !result.stdout.contains("reply-selected"))
+    }
+
+    @Test func fullThreadPageSharesSchemaChecksOnWideMessageTables() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        for (table, count) in [("message", 95), ("attachment", 45)] {
+            try fx.exec((0..<count).map { "ALTER TABLE \(table) ADD COLUMN fixture_extra_\($0) TEXT" }.joined(separator: ";"))
+        }
+        for id in Int64(100)..<200 {
+            try fx.insertReplyResult(rowid: id, guid: "reply-\(id)", text: "short", chatRowid: 1, parentGUID: "root")
+        }
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let result = try captureCommand {
+            try ReplyRead.parse(["--chat-guid", "iMessage;+;chat999", "--root-guid", "root",
+                                 "--part-index", "2", "--limit", "100"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == nil, Comment(rawValue: result.stdout))
+        let page = try payload(from: result.stdout)
+        #expect((page["replies"] as? [[String: Any]])?.compactMap { $0["message_rowid"] as? Int } == Array(100..<200))
+        #expect(page["next_after_rowid"] == nil)
+    }
+
+    @Test(arguments: ["chat_id", "message_id", "max-rowid-real-edge", "root-author", "reply-author"])
+    func exactThreadReadRefusesMalformedRows(_ scenario: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "reply", text: "child", chatRowid: 1, parentGUID: "root", parentPart: "2")
+        switch scenario {
+        case "chat_id": try fx.exec("UPDATE chat_message_join SET chat_id=x'31' WHERE message_id=80")
+        case "message_id": try fx.exec("UPDATE chat_message_join SET message_id=x'3830' WHERE message_id=80")
+        case "max-rowid-real-edge":
+            try fx.exec("UPDATE message SET ROWID=9223372036854775807 WHERE ROWID=80; UPDATE chat_message_join SET message_id=1e100 WHERE message_id=80")
+        case "root-author": try fx.exec("UPDATE message SET is_from_me=2 WHERE ROWID=70")
+        default: try fx.exec("UPDATE message SET is_from_me=x'31' WHERE ROWID=80")
+        }
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        let result = try captureCommand {
+            try ReplyRead.parse(["--chat-guid", "iMessage;+;chat999", "--root-guid", "root", "--part-index", "2"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode != nil)
+        #expect(!result.stdout.contains("\"body\""))
+    }
+
+    @Test
+    func threadReadSeparatesIdenticalBodiesInMatchingGroupsAndNeighboringThreads() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "first-root", chatRowid: 1)
+        try fx.exec("""
+            UPDATE chat SET display_name = 'Test Group' WHERE ROWID = 4;
+            INSERT INTO chat_handle_join SELECT 4, handle_id FROM chat_handle_join WHERE chat_id = 1;
+            """)
+        for (id, root, chat) in [(71, "neighbor-root", 1), (72, "other-group-root", 4)] {
+            try fx.exec("""
+                INSERT INTO message(ROWID, guid, text, attributedBody, is_from_me, service)
+                SELECT \(id), '\(root)', text, attributedBody, is_from_me, service FROM message WHERE ROWID = 70;
+                INSERT INTO chat_message_join VALUES (\(chat), \(id));
+                """)
+        }
+        let cases: [(String, Int64, String, String)] = [
+            ("iMessage;+;chat999", 1, "first-root", "first-reply"),
+            ("iMessage;+;chat999", 1, "neighbor-root", "neighbor-reply"),
+            ("iMessage;+;chat888", 4, "other-group-root", "other-group-reply")
+        ]
+        for (i, entry) in cases.enumerated() {
+            try fx.insertReplyResult(rowid: Int64(90 + i), guid: entry.3,
+                                     text: "same reply", chatRowid: entry.1, parentGUID: entry.2, parentPart: "2")
+        }
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        for (chat, _, root, expected) in cases {
+            let args = ["--chat-guid", chat, "--root-guid", root, "--part-index", "2"]
+            let result = try captureCommand { try ReplyRead.parse(args).run(dependencies: deps) }
+            let data = try payload(from: result.stdout)
+            #expect(data["chat_guid"] as? String == chat)
+            #expect((data["root"] as? [String: Any])?["message_guid"] as? String == root)
+            #expect((data["replies"] as? [[String: Any]])?.compactMap { $0["message_guid"] as? String } == [expected])
+        }
+        let crossed = ["--chat-guid", cases[2].0, "--root-guid", cases[0].2, "--part-index", "2"]
+        let denied = try captureCommand { try ReplyRead.parse(crossed).run(dependencies: deps) }
+        #expect(denied.exitCode != nil)
+        #expect(!denied.stdout.contains("same reply"))
+    }
+
     @Test func findContactUsesInjectedAddressBook() throws {
         let command = try FindContact.parse(["Alice"])
         let output = try captureStdout {

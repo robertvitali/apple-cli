@@ -611,15 +611,39 @@ public final class SQLiteReader {
         }
     }
 
+    static func bindBlob(_ data: Data, to statement: OpaquePointer?, at index: Int32) -> Int32 {
+        guard let length = Int32(exactly: data.count) else { return SQLITE_TOOBIG }
+        if data.isEmpty { return sqlite3_bind_zeroblob(statement, index, 0) }
+        return data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, length, SQLITE_TRANSIENT) }
+    }
+
     @discardableResult
     public func rows(_ sql: String, _ binds: [String] = []) throws -> [Row] {
+        try rows(sql, binds, trailingBlob: nil)
+    }
+
+    package func rows(_ sql: String, _ binds: [String], trailingBlob: Data?) throws -> [Row] {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DBError.prepare(String(cString: sqlite3_errmsg(db)))
         }
         defer { sqlite3_finalize(stmt) }
-        for (i, value) in binds.enumerated() {
-            sqlite3_bind_text(stmt, Int32(i + 1), value, -1, SQLITE_TRANSIENT)
+        if let trailingBlob {
+            let count = sqlite3_bind_parameter_count(stmt)
+            guard count > 0, binds.count == Int(count) - 1 else { throw DBError.prepare("invalid binding count") }
+            for (i, value) in binds.enumerated() {
+                guard let length = Int32(exactly: value.utf8.count),
+                      sqlite3_bind_text(stmt, Int32(i + 1), value, length, SQLITE_TRANSIENT) == SQLITE_OK else {
+                    throw DBError.prepare("invalid text binding")
+                }
+            }
+            guard Self.bindBlob(trailingBlob, to: stmt, at: count) == SQLITE_OK else {
+                throw DBError.prepare("invalid binary binding")
+            }
+        } else {
+            for (i, value) in binds.enumerated() {
+                sqlite3_bind_text(stmt, Int32(i + 1), value, -1, SQLITE_TRANSIENT)
+            }
         }
         let columnCount = Int(sqlite3_column_count(stmt))
         var out: [Row] = []

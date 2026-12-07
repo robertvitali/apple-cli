@@ -353,12 +353,12 @@ public final class SQLiteReadTransaction {
     }
 
     /// In addition to the standard read functions, observation queries may compute MIN and MAX.
-    package func observationRows(_ sql: String, _ binds: [String]) throws -> [SQLiteReader.Row] {
+    package func observationRows(_ sql: String, _ binds: [String], trailingBlob: Data? = nil) throws -> [SQLiteReader.Row] {
         var rows: [SQLiteReader.Row] = []
         try withReading { db in
             permitMinMax = true
             defer { permitMinMax = false }
-            try readRows(sql, binds, on: db) { rows.append($0) }
+            try readRows(sql, binds, trailingBlob: trailingBlob, on: db) { rows.append($0) }
         }
         return rows
     }
@@ -417,13 +417,15 @@ public final class SQLiteReadTransaction {
     }
 
     private func readRows(
-        _ sql: String, _ binds: [String], on db: OpaquePointer,
+        _ sql: String, _ binds: [String], trailingBlob: Data? = nil, on db: OpaquePointer,
         _ consume: (SQLiteReader.Row) throws -> Void
     ) throws {
         guard !sql.utf8.contains(0), sql.utf8.count <= 65_536 else { throw Failure.invalidQuery }
-        guard binds.count <= 512,
+        let blobBytes = trailingBlob?.count ?? 0
+        let parameterCount = binds.count + (trailingBlob == nil ? 0 : 1)
+        guard parameterCount <= 512, blobBytes <= min(limits.valueBytes, 65_536),
               binds.allSatisfy({ $0.utf8.count <= min(limits.valueBytes, 65_536) }),
-              binds.reduce(0, { $0 + $1.utf8.count }) <= 65_536 else {
+              binds.reduce(blobBytes, { $0 + $1.utf8.count }) <= 65_536 else {
             throw Failure.invalidBindings
         }
         var statement: OpaquePointer?
@@ -435,13 +437,16 @@ public final class SQLiteReadTransaction {
                   String(cString: tail).utf8.allSatisfy({ [9, 10, 13, 32].contains($0) }),
                   sqlite3_stmt_readonly(statement) != 0 else { throw Failure.invalidQuery }
         }
-        guard sqlite3_bind_parameter_count(statement) == binds.count else { throw Failure.invalidBindings }
+        guard sqlite3_bind_parameter_count(statement) == parameterCount else { throw Failure.invalidBindings }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         for (index, bind) in binds.enumerated() {
             try bind.withCString {
                 try check(sqlite3_bind_text(statement, Int32(index + 1), $0,
                                             Int32(bind.utf8.count), transient), expecting: SQLITE_OK)
             }
+        }
+        if let trailingBlob {
+            try check(SQLiteReader.bindBlob(trailingBlob, to: statement, at: Int32(parameterCount)), expecting: SQLITE_OK)
         }
         let columns = sqlite3_column_count(statement)
         guard (1...128).contains(columns) else { throw Failure.invalidQuery }

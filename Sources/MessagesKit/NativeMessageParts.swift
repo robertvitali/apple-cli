@@ -34,18 +34,22 @@ public enum NativeMessageParts {
     /// also receive index zero even though read results omit them from the map.
     static func singleActionRange(for part: NativePart, among parts: [NativePart],
                                   text: String) -> UTF16Range? {
-        guard part.utf16Ranges.count == 1, let range = part.utf16Ranges.first else { return nil }
-        if part.index == 0 {
-            var remaining = text.utf16.count
-            for mappedPart in parts {
-                for span in mappedPart.utf16Ranges {
-                    guard span.length > 0, span.length <= remaining else { return nil }
-                    remaining -= span.length
-                }
+        guard part.utf16Ranges.count == 1, hasUnambiguousIndex(part.index, among: parts, text: text) else { return nil }
+        return part.utf16Ranges.first
+    }
+
+    /// Unindexed runs can also address index zero. Decoded runs partition the
+    /// string, so any unmapped UTF-16 units make an explicit zero ambiguous.
+    static func hasUnambiguousIndex(_ index: Int, among parts: [NativePart], text: String) -> Bool {
+        guard index == 0 else { return true }
+        var remaining = text.utf16.count
+        for part in parts {
+            for span in part.utf16Ranges {
+                guard span.length > 0, span.length <= remaining else { return false }
+                remaining -= span.length
             }
-            guard remaining == 0 else { return nil }
         }
-        return range
+        return remaining == 0
     }
 
     public struct Mention: Equatable, Sendable {
@@ -374,16 +378,13 @@ public enum NativeMessageParts {
         }
 
         private func collapse(_ runs: [(Int, UTF16Range, String?)]) throws -> [NativePart] {
-            var guidByIndex: [Int: String?] = [:]
+            var positionByIndex: [Int: Int] = [:]
             var parts: [NativePart] = []
             for (index, range, guid) in runs {
-                if let known = guidByIndex[index], known.map({ Data($0.utf8) }) != guid.map({ Data($0.utf8) }) {
-                    throw DecodeError.fail(.corrupt, "conflicting-attachment-guid")
-                }
-                guidByIndex.updateValue(guid, forKey: index)
-                if let existing = parts.indices.first(where: {
-                    parts[$0].index == index && parts[$0].attachmentGUID.map({ Data($0.utf8) }) == guid.map({ Data($0.utf8) })
-                }) {
+                if let existing = positionByIndex[index] {
+                    guard parts[existing].attachmentGUID.map({ Data($0.utf8) }) == guid.map({ Data($0.utf8) }) else {
+                        throw DecodeError.fail(.corrupt, "conflicting-attachment-guid")
+                    }
                     if let last = parts[existing].utf16Ranges.last, last.location + last.length == range.location {
                         parts[existing].utf16Ranges[parts[existing].utf16Ranges.count - 1] =
                             UTF16Range(location: last.location, length: last.length + range.length)
@@ -391,6 +392,7 @@ public enum NativeMessageParts {
                         parts[existing].utf16Ranges.append(range)
                     }
                 } else {
+                    positionByIndex[index] = parts.count
                     parts.append(NativePart(index: index, utf16Ranges: [range], attachmentGUID: guid))
                 }
             }

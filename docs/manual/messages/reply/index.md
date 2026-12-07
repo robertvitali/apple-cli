@@ -1,6 +1,6 @@
 # apple messages reply
 
-Send an exact threaded reply in Messages.
+Read a specific message thread or send a reply.
 
 ## Synopsis
 
@@ -10,10 +10,11 @@ apple messages reply
 
 ## Description
 
-Groups experimental exact threaded reply sends for Messages. It sends text or one file in a direct conversation and can preview a reply to an exact iMessage group target.
+Read a specific reply thread by its conversation, root, and part. The send subcommand supports experimental exact replies. It sends text or one file in a direct conversation and can preview a reply to an exact iMessage group target.
 
 ## Subcommands
 
+- [`read`](./read.md) — Read one native reply thread by conversation, root message GUID and part.
 - [`send`](./send.md) — Send a direct reply or preview a group reply to an exact message.
 
 ## Inherited options

@@ -5,13 +5,13 @@ import Foundation
 struct Reply: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "reply",
-        abstract: "Send an exact threaded reply in Messages.",
-        subcommands: [ReplySend.self]
+        abstract: "Read a specific message thread or send a reply.",
+        subcommands: [ReplyRead.self, ReplySend.self]
     )
     @OptionGroup var global: GlobalOptions
     func run() throws {
         try runGuarded(tool: tool) {
-            throw AppleError.validation("specify a reply subcommand: send")
+            throw AppleError.validation("specify a reply subcommand: read, send")
         }
     }
 }

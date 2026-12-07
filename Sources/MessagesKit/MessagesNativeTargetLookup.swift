@@ -36,6 +36,65 @@ enum MessagesNativeTargetLookup {
         }
     }
 
+    enum GUIDTable: String { case chat, message, attachment }
+
+    // A text lookup can miss a second owner stored as a BLOB. Numeric storage
+    // can share bytes only with a numeric spelling, e.g. "123" or "1.5".
+    static func guidOwnerQuery(for guid: String, in table: GUIDTable) -> String {
+        let bind = "?1"
+        // The first BLOB uses the store's encoding, the second uses the CLI's UTF-8 bytes.
+        let exactKeys = "guid COLLATE BINARY IN (?1, CAST(?1 AS BLOB), ?2)"
+        let exactBytes = "(CAST(guid AS BLOB) = CAST(?1 AS BLOB) OR guid = ?2)"
+        guard let number = Double(guid), !number.isNaN else {
+            return """
+                SELECT ROWID AS rowid, typeof(guid) AS kind FROM \(table.rawValue)
+                WHERE \(exactKeys) AND \(exactBytes) LIMIT 2
+                """
+        }
+
+        let numericKeys: String
+        if guid == "Inf" || guid == "-Inf" {
+            numericKeys = number.sign == .minus ? "guid COLLATE BINARY = -1e999" : "guid COLLATE BINARY = 1e999"
+        } else {
+            // Older SQLite versions round REALs to 15 significant digits when
+            // casting to text. Adjacent doubles can therefore own identical
+            // bytes. Seek a wider 12-digit interval, padded for subnormals.
+            // A rounded decimal at the finite limit can parse as infinity.
+            let center: String
+            if number.isFinite {
+                center = "CAST(\(bind) AS REAL)"
+            } else {
+                center = number.sign == .minus ? "-1.7976931348623157e308" : "1.7976931348623157e308"
+            }
+            let below = number.sign == .minus ? "1.000000000001" : "0.999999999999"
+            let above = number.sign == .minus ? "0.999999999999" : "1.000000000001"
+            // TEXT affinity compares range endpoints lexicographically. Probe
+            // the index for a numeric key first: an empty scalar subquery
+            // supplies NULL, so SQLite skips the range on ordinary TEXT stores.
+            let upper = "(SELECT \(center) * \(above) + 1e-320 FROM \(table.rawValue) WHERE guid COLLATE BINARY < '' LIMIT 1)"
+            numericKeys = "guid COLLATE BINARY BETWEEN (\(center) * \(below) - 1e-320) AND \(upper)"
+        }
+        // Some stores give the GUID column no affinity. Many adjacent REAL
+        // keys can fall in the rounding interval without owning the requested
+        // bytes. Refuse an overfull interval before inspecting individual keys.
+        let candidateLimit = 32
+        return """
+            WITH candidates(id, guid) AS MATERIALIZED (
+                SELECT ROWID, guid FROM \(table.rawValue)
+                WHERE \(exactKeys) OR \(numericKeys) LIMIT \(candidateLimit + 1)
+            ), overflow AS (SELECT 1 FROM candidates LIMIT 1 OFFSET \(candidateLimit))
+            SELECT NULL AS rowid, 'limit' AS kind FROM overflow
+            UNION ALL
+            SELECT id, typeof(guid) FROM candidates
+            WHERE NOT EXISTS (SELECT 1 FROM overflow) AND \(exactBytes)
+            LIMIT 2
+            """
+    }
+
+    static func blobLiteral(_ bytes: [UInt8]) -> String {
+        "x'" + bytes.map { String(format: "%02x", $0) }.joined() + "'"
+    }
+
     // A positive ID can be hidden in a REAL that truncates to it, or a TEXT/BLOB key.
     // Unary + keeps the numeric bound free of affinity even on untyped join columns.
     // Both range endpoints can then constrain the index before CAST filters candidates.
