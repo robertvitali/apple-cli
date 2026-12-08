@@ -31,6 +31,13 @@ struct MessagesReplySendRequest: Codable, Equatable, Sendable {
     let text: String?
     let attachmentDraft: MessagesReplyAttachmentDraftEvidence?
 
+    private struct PayloadKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
     enum CodingKeys: String, CodingKey {
         case chatGUID = "chat_guid"
         case messageGUID = "message_guid"
@@ -119,6 +126,11 @@ struct MessagesReplySendRequest: Codable, Equatable, Sendable {
     }
 
     init(from decoder: any Decoder) throws {
+        // Ignoring a newer sender's target constraints can broaden a reply.
+        let fields = try decoder.container(keyedBy: PayloadKey.self)
+        guard fields.allKeys.allSatisfy({ CodingKeys(rawValue: $0.stringValue) != nil }) else {
+            throw MessagesReplyComposerAXError.invalidPayload
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(chatGUID: c.decode(String.self, forKey: .chatGUID),
                       messageGUID: c.decode(String.self, forKey: .messageGUID),

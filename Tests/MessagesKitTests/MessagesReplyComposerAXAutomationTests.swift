@@ -834,6 +834,20 @@ struct MessagesReplyComposerAXAutomationTests {
     }
 
 
+    @Test(arguments: [false, true])
+    func sendRegistryRefusesUnknownThreadConstraint(file: Bool) throws {
+        let payload = try sendRequest(attachmentDraft: file ? attachmentDraftPayload().1 : nil).workerPayloadData()
+        let registry = MessagesWorkerRegistry(replyDriver: FakeReplyDriver())
+        #expect(registry.operation(for: try WorkerCommand(name: "messages.reply.send", payload: payload)) != nil)
+        var object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let digest = try AppleAutomationJournal.targetDigest(forOpaqueIdentifier: "existing reply").value
+        object["group_witness"] = ["childRowID": 71, "childGUID": "child-guid",
+                                   "childIsFromMe": false, "childDigest": digest, "directChat": true] as [String: Any]
+        let constrained = try JSONSerialization.data(withJSONObject: object)
+        try #require(constrained.count <= 4096)
+        #expect(registry.operation(for: try WorkerCommand(name: "messages.reply.send", payload: constrained)) == nil)
+    }
+
     @Test func sendDoesNotRetryOrClearTextWhenReturnDispatchThrows() throws {
         let driver = FakeReplyDriver()
         var returnPresses = 0
