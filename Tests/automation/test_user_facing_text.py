@@ -22,7 +22,8 @@ APPLE_MAIL_MCP_HOME; oracle; superset; parity; port-specs; "CLI-only" or "CLI ex
 "curated extras"; "(ports ...)"), a parity-worklist id (extra32, gap7), or any name in
 RETIRED_NAMES. The one sanctioned use of "oracle" is the `mail export --layout` value, an
 accepted input whose name cannot change without breaking callers; EXEMPT_PHRASES removes exactly
-its spellings before matching.
+its spellings before matching. The native Messages Send menu identifier is also a retired
+tool name. Only its exact Accessibility comparison is internal.
 
 RETIRED_NAMES is recorded here, never parsed from docs/port-specs, so the list is reviewable and
 cannot grow by accident. It holds only names the CLI does not use itself: the retired servers' short
@@ -287,6 +288,28 @@ def tree_files(base, suffix):
             yield repo_file(path)
 
 
+def swift_units(rel, text):
+    # Messages supplies this AX identifier. Keep the same name banned in output,
+    # including other literals in this file and any text added to the comparison line.
+    menu_lookup = (
+        'try $0.identifier(deadline: deadline) == "send_message" '
+        '&& $0.role(deadline: deadline) == kAXMenuItemRole'
+    )
+    menu_source = "Sources/MessagesKit/MessagesReplyComposerAXAutomation.swift"
+    menu_lines = []
+    if rel == menu_source:
+        menu_lines = [n for n, source in enumerate(text.split("\n"), 1)
+                      if source.strip() == menu_lookup]
+    for line, value in swift_literals(text):
+        if value in EXEMPT_LITERALS:
+            continue
+        if value == "send_message" and menu_lines == [line]:
+            continue
+        if any(marker in value for marker in SCRIPT_MARKERS):
+            value = strip_script_comments(value)
+        yield f"{rel}:{line}", value
+
+
 def user_facing_units():
     units = []
     for page in tree_files(MANUAL, ".md"):
@@ -298,13 +321,7 @@ def user_facing_units():
     for number, line in enumerate(repo_file(README).read_text(encoding="utf-8").split("\n"), 1):
         units.append((f"README.md:{number}", line))
     for source in tree_files(SOURCES, ".swift"):
-        rel = source.relative_to(ROOT)
-        for line, value in swift_literals(source.read_text(encoding="utf-8")):
-            if value in EXEMPT_LITERALS:
-                continue
-            if any(marker in value for marker in SCRIPT_MARKERS):
-                value = strip_script_comments(value)
-            units.append((f"{rel}:{line}", value))
+        units.extend(swift_units(source.relative_to(ROOT).as_posix(), source.read_text(encoding="utf-8")))
     return units
 
 
@@ -378,6 +395,21 @@ class SwiftLiteralTokenizerTests(unittest.TestCase):
 
 
 class MatcherTests(unittest.TestCase):
+    def test_send_message_exemption_is_limited_to_the_native_menu_lookup(self):
+        path = "Sources/MessagesKit/MessagesReplyComposerAXAutomation.swift"
+        lookup = ('try $0.identifier(deadline: deadline) == "send_message" '
+                  '&& $0.role(deadline: deadline) == kAXMenuItemRole')
+        self.assertEqual(violations(swift_units(path, "\n    " + lookup)), [])
+        self.assertEqual(violations(swift_units(path, lookup + "\n    " + lookup)),
+                         [f"{path}:1: 'send_message'", f"{path}:2: 'send_message'"])
+        self.assertEqual(violations(swift_units(path, lookup + '\nprint("send_message")')),
+                         [f"{path}:2: 'send_message'"])
+        self.assertEqual(violations(swift_units("other.swift", lookup)),
+                         ["other.swift:1: 'send_message'"])
+        self.assertEqual(violations(swift_units(path, lookup + '; print("send_message")')),
+                         [f"{path}:1: 'send_message'"] * 2)
+        self.assertEqual(violations([("manual", "send_message")]), ["manual: 'send_message'"])
+
     def test_vocabulary_and_names_are_caught(self):
         units = [("a", "Calendar events (ports calendar_events)."),
                  ("b", "Use list-folders to see folders."),
