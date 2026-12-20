@@ -10,7 +10,7 @@ apple messages conversations [flags]
 
 ## Description
 
-Discovers direct conversations, named groups and unnamed groups. Each row includes `chat_rowid`, `chat_guid`, `chat_identifier`, available display/service metadata, participants and last activity. `last_activity_normalized_seconds` and `last_activity_normalized_nanoseconds` provide the normalized Apple-epoch time as an exact pair, while `last_activity_timestamp` retains the raw database value. Use `chat_guid` or the local `chat_rowid` with `messages history` and `messages get`; display names and message text are not exact selectors. The existing `messages chats` command continues to list named chats only.
+Discovers direct conversations, named groups and unnamed groups. Each row includes `chat_rowid`, `chat_guid`, `chat_identifier`, available display/service metadata, participants and last activity. `last_activity_normalized_seconds` and `last_activity_normalized_nanoseconds` provide the normalized Apple-epoch time as an exact pair, while `last_activity_timestamp` retains the raw database value. Use `chat_guid` or the local `chat_rowid` with `messages history` and `messages get`; display names and message text are not exact selectors. The existing `messages chats` command continues to list named chats only. Use `messages resolve-group` for Contacts-backed group selection.
 
 ## Options
 

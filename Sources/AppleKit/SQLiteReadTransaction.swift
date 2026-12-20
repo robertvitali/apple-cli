@@ -336,7 +336,17 @@ public final class SQLiteReadTransaction {
         _ sql: String, _ binds: [String] = [],
         _ consume: (SQLiteReader.Row) throws -> Void
     ) throws {
-        try withReading { db in try readRows(sql, binds, on: db, consume) }
+        try forEachRow(sql, binds, trailingBlob: nil, consume)
+    }
+
+    /// Preserve the stored byte identity of a final binary lookup key.
+    package func forEachRow(
+        _ sql: String, _ binds: [String], trailingBlob: Data?,
+        _ consume: (SQLiteReader.Row) throws -> Void
+    ) throws {
+        try withReading { db in
+            try readRows(sql, binds, trailingBlob: trailingBlob, on: db, consume)
+        }
     }
 
     /// Fixed main-schema introspection shares the observation's row, value and time budgets.

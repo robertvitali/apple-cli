@@ -1,6 +1,6 @@
 # apple messages reply send
 
-Send a direct reply or preview a group reply to an exact message.
+Send text or one file to an exact thread in a direct or group iMessage chat.
 
 ## Synopsis
 
@@ -10,7 +10,7 @@ apple messages reply send [flags]
 
 ## Description
 
-Sends a text or single-file reply to an exact message in a direct conversation. Use `--dry-run` outside test mode to preview an exact iMessage group reply. Select the conversation with exactly one of `--chat-rowid` or `--chat-guid`; select the message with exactly one of `--message-rowid` or `--message-guid`; pass `--part-index` for the decoded native part and exactly one of `--body` or `--file` for reply content.
+Eligible DM and group replies send by default. Preview with `--dry-run`. Leave Messages untouched. The CLI checks thread and draft before Return (text) or Send Message (file). Even chooser confirmation can be uncertain. Check saved replies. Never resend. Unwitnessed DMs need one chat selector (`--chat-guid` or `--chat-rowid`) and one message selector (`--message-guid` or `--message-rowid`). Witnessed replies need the saved chat GUID, root GUID (`--message-guid`), native part, child GUID (`--witness-reply-guid`) and all participant handles.
 
 ## Options
 
@@ -20,16 +20,18 @@ Sends a text or single-file reply to an exact message in a direct conversation. 
   <br>Conversation GUID from chat.guid.
 - `--chat-rowid` `<chat-rowid>`
   <br>Local conversation ROWID from chat.ROWID.
-- `--experimental-ui-handoff`
-  <br>Allow the bounded Messages UI handoff required to send the reply.
+- `--expected-handle` `<expected-handle>` *(repeatable)*
+  <br>Saved participant phone or email. Repeat for every participant in a witnessed thread.
 - `--file` `<file>`
-  <br>Single attachment file to send as the reply. Mutually exclusive with --body.
+  <br>One attachment to send to the selected thread. Sending requires an empty clipboard. Mutually exclusive with --body.
 - `--message-guid` `<message-guid>`
-  <br>Message GUID from message.guid.
+  <br>Saved message GUID. For a witnessed reply, select the thread root.
 - `--message-rowid` `<message-rowid>`
   <br>Local message ROWID from message.ROWID.
 - `--part-index` `<part-index>`
-  <br>Native Messages part index to reply to.
+  <br>Native Messages part index. Required to send a reply.
+- `--witness-reply-guid` `<witness-reply-guid>`
+  <br>Stored GUID of an existing child reply in the selected root thread. For witnessed replies, pass the root with --message-guid and its part with --part-index.
 
 ## Inherited options
 
@@ -48,6 +50,12 @@ Sends a text or single-file reply to an exact message in a direct conversation. 
 
 ## Examples
 
+Preview a reply to a saved group thread
+
+```console
+apple messages reply send --dry-run --chat-guid 'iMessage;+;chat123' --message-guid 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE' --part-index 0 --witness-reply-guid 'BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF' --expected-handle '+12125550101' --expected-handle bob@example.com --body 'A reply to this thread'
+```
+
 Preview a sandboxed exact text reply
 
 ```console
@@ -60,21 +68,88 @@ Preview a sandboxed exact attachment reply
 apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --file ./apple-cli-test.png --dry-run --test-mode
 ```
 
-Execute a text reply with explicit UI handoff opt-in
+Execute a text reply
 
 ```console
-APPLE_TEST_MODE=1 apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --body 'apple-cli-test reply' --experimental-ui-handoff
+APPLE_TEST_MODE=1 apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --body 'apple-cli-test reply'
 ```
 
-Execute an attachment reply with explicit UI handoff opt-in
+Execute an attachment reply
 
 ```console
-APPLE_TEST_MODE=1 apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --file ./apple-cli-test.png --experimental-ui-handoff
+APPLE_TEST_MODE=1 apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --file ./apple-cli-test.png
 ```
 
 ## Notes
 
-Pass exactly one of `--body` or `--file`. Text replies must be nonempty and at most 2048 UTF-8 bytes; `--body` is used instead of `--text` because `--text` is the global output-format flag. Attachment replies accept one local regular file through the shared attachment source policy, capped at 25 MiB. The private draft copy retains the resolved source filename and extension. Its filename must be at most 255 UTF-8 bytes and cannot contain a slash, NUL, or ASCII control character. Verification requires unchanged file content: if Messages transforms or reencodes the attachment, a size or hash mismatch leaves the operation uncertain even if the file was sent. Do not resend to resolve that uncertainty. Execution copies that file into an operation-owned private draft location before the UI handoff, pastes exactly once, accepts only the observed native attachment marker shape as pre-send UI readiness, posts one Return key pair, and then requires strict database proof for one fresh outgoing reply row in the selected chat with integer `is_sent = 1` and `error = 0`, plus one attachment join whose safe Messages attachment file matches the copied content hash and size. Both text and attachment replies require the native send-status columns before handoff. A matching outgoing row must have integer is_sent = 1 and error = 0. Verification polls pending rows within the operation deadline and refuses failed or unavailable send status. This is local observed state, not a recipient-delivery or cross-device synchronization guarantee. Draft UI metadata is not treated as file identity proof. Successful text results report `verification_source: ui_clean_state_and_database_correspondence`; successful attachment results report `verification_source: ui_clean_state_database_correspondence_and_attachment_content` and an `attachment` object with `attachment_rowid`, `attachment_guid`, `attachment_filename`, `attachment_sha256`, `attachment_size`, and `copy_cleanup`. The private copy is reclaimed only after the journal durably records observed success. `copy_cleanup: complete` means reclamation finished; `incomplete` means some private staging content may remain, with `copy_directory` identifying its directory for inspection. Incomplete copy cleanup does not reverse a verified send and must not prompt a resend. A process crash between journal resolution and reclamation can also leave staging content behind. Both modes report `sent_message_rowid`, `sent_message_guid`, `parent_message_guid`, `parent_native_part`, and the exact target. Dry run performs no UI work, creates no journal entry, and for attachments creates no draft copy. If Messages already restored the clean main composer after send, no cancel is sent; if an owned reply composer remains empty, exactly one `AXCancel` closes it. The command preserves nonempty drafts on failure because the native marker cannot prove attachment ownership. After the first send dispatch, it never retries Return. The worker rechecks the target in a fresh Messages database read before opening Reply, inserting or pasting content, and pressing Return. An omitted part index requires a single part covering the whole body. A supplied index must identify one native part unambiguously. The selected UI element has no independent message GUID, so a UI selection change can still send a reply to the wrong message. Database thread-originator metadata alone never authorizes a write; the parent accepts the worker ACK only after strict same-chat new-row proof. If verification or UI/clipboard cleanup fails after handoff, the command reports uncertainty and acknowledges the send may have occurred. Nested targets require one unambiguous, single-part selected message linked to one unique single-part root in the same conversation. Multi-hop chains are unsupported. Group previews return `participant_count`. Direct conversation targets return `participant_handle`. Execution and test mode support direct conversations only. The selected message and resolved root are bound independently through preflight and final verification. The target includes selected `is_from_me` and a `thread_root` object; `root_is_from_me` continues to describe the root. Messages may persist the thread root instead of the selected reply as the new row's originator. Such a result requires the verified UI ACK, an unchanged bound relationship, and exactly one fresh owned outgoing row in the bounded scan, including unrelated outgoing text or attachments when checking ambiguity. Both strict and thread-root judges use that same scan. The result adds `observed_thread_originator`, `persisted_parent_matches_requested`, and `reply_relationship` (`requested-target` or `thread-root`). Existing `parent_message_guid` and `parent_native_part` always describe the observed native pair. A thread-root result establishes thread correspondence, not a database-proven immediate parent. Existing `verification_source` values remain unchanged; `verification` explicitly describes thread-root correspondence when applicable. Dry-run previews contain no observed relationship result. A verification-stage window or relationship drift may include a value-free reason suffix; it remains a refusal and never causes a retry.
+### Eligibility and preview
+
+Use `--body` or one owned regular local `--file` (1 byte–25 MiB). `--text` controls output. Private copies keep the resolved filename (≤255 UTF-8 bytes, no slash, NUL or ASCII controls). Preserve unresolved copies.
+
+UTF-8 limits are 1–4,096 bytes for targets and 1–2,048 for replies (no U+FFFC). Encoded requests including roster, IDs, witness and evidence must fit 4,096 bytes.
+
+Sends require iMessage, `is_sent`, `error` and `cache_has_attachments`. Files also need GUID, filename and byte count.
+
+Groups require a witness. Root and witness need 12–4,096 UTF-8 bytes each. Neither may contain the other’s bytes in order, even with gaps.
+
+Send requires `--part-index` and an attachment-free target. DM preview can infer a whole-body part. Checks precede Reply, insertion, selection and Send. Bubbles lack GUIDs, so selection drift can misdirect replies.
+
+Nested targets link directly to one root in the chat. Both need one part. Group previews show `participant_count`, DMs `participant_handle`.
+
+Preview skips UI, journal and staging. Text previews can check frame size. File previews lack staged evidence and cannot. Unwitnessed group previews may resolve attached roots ineligible for Send.
+
+Unwitnessed DMs need one matching text area, matching panel and no attachment. Competing text, missing links or unrelated archives can block sends. `reply-composer-archive-format` indicates an unknown header and `reply-composer-archive-typedstream` a readable header with unverified content. Witnessed scans reserve one of 32,768 linked rows for submission.
+
+On failure, check for open choosers and drafts.
+
+Uniqueness scans allow 250,000 rows, 384 MiB total, 2 MiB per value and 8 seconds within 30 overall. Files may need five scans plus group cleanup. Parent samples get five seconds each. Late version reads block Send.
+
+Quoting the witness or DM target may cause ambiguity. Concurrent replies can exceed the row limit. Witnessed sends need a unique panel and one text part covering the whole root. After iMessage confirmation the field may say Reply or lack a label. Any explicit service must be iMessage.
+
+### Submission risks
+
+Leave Messages and the chooser untouched. A roster change can alter recipients. Typing can replace a draft or reply. Files added during focus checks can accompany text. Switching chats at Return can send another draft.
+
+File sends require macOS 27.2.1 (26B131), Messages 1491.200.101.1.4 on disk and running, and an empty clipboard. Other builds refuse before Open (`reply-attachment-chooser-build-unverified`) but allow text, previews and reads. Clipboard checks inspect only items and types. Late copies can go undetected.
+
+Only text insertion, text Return, Send Message and group cancellation have a 20 ms start limit. Chooser actions use the overall deadline. Go to Folder checks focus last. Return may confirm a changed path or reach another field. Before Open, the CLI rechecks selected columns and the sole exact URL. Changes during selection can stage a file over a new draft.
+
+After Open, app and system focus must return to the reply field. The CLI checks the thread, single file, empty caption and private copy. Binding and outgoing-row checks bracket a focus read. Clipboard and database version checks follow final focus. Outgoing rows above the parent’s initial maximum or version changes since the scan block Send. Late commits, older edits or delayed sends can still cause duplicates.
+
+The CLI invokes Edit → Send Message at most once and checks saved bytes and thread. Filenames may be hidden. Late input can redirect replies, swap files or add captions.
+
+### Receipts and saved replies
+
+Success requires worker acknowledgment, clean UI, two matching samples and a durable journal entry. Neither dates nor receipts prove origin, sync or delivery.
+
+Receipts include the target, `sent_message_rowid`, `sent_message_guid`, `parent_message_guid` and `parent_native_part`. The `verification_source` depends on content.
+
+- Text uses `ui_clean_state_and_database_correspondence`. Archived text must match, flags and joins must agree and files must be absent.
+- Files use `ui_clean_state_database_correspondence_and_attachment_content`. The `attachment` includes `attachment_rowid`, `attachment_guid`, `attachment_filename`, `attachment_sha256`, `attachment_size` and `copy_cleanup`. A full-range archived attachment part, size and SHA-256 must match. Reencoding can block verification.
+
+New rows need integer `is_sent = 1` and `error = 0`. Only the first sample allows 20 extra polls within budget.
+
+Unwitnessed DM children require separate message and root checks, including root text and UTF-16 range. See `is_from_me`, `thread_root` and `root_is_from_me`.
+
+Both samples require one outgoing row above the same global maximum, linked to the root and part. Immediate parentage remains unproven. See `observed_thread_originator`, `persisted_parent_matches_requested`, `reply_relationship` (`requested-target` or `thread-root`) and `verification`. Preview omits observations.
+
+After panel, transport or journal errors, matches cannot exclude duplicates. Exit 69 can mean refusal or a saved reply without a receipt. Native file timing and clean acknowledgment remain unverified. Treat folder confirmation and Open as possible sends.
+
+### Recovery
+
+Never retry uncertain sends. Check the panel, thread, recent outgoing messages and `messages automation status`. Threads can omit unlinked sends. For an eligible mistake, verify the outgoing GUID before Messages Undo Send or Beeper’s `imessage-cli undo-send OUTGOING_MESSAGE_GUID`.
+
+Non-handoff can leave a private copy. Worker refusal can leave a draft. Verify thread and payload before recovery, even without a response. Matches cannot prove causation.
+
+Preview [automation recover](../automation/recover.md) with `--op-id OPERATION_ID --dry-run --acknowledge-possible-late-effects`. After inspection, replace `--dry-run` with `--execute` to clear the pending gate. Recovery leaves private copies in place.
+
+Diagnostics can reuse two matches. Fresh reads get up to three seconds within the remaining action or eight-second post-ACK budget. Cancellation may skip checks. On timeout use `messages reply read`. Cleanup errors can leave saved replies pending.
+
+Panels must offer AXCancel. The CLI never cancels DM panels. After group submission, UI and database checks may permit one cancellation of the retained empty panel before readback. Observed focus loss, panel loss or replacement, or draft contents veto closure. Late typing risks draft loss. Leave Messages untouched. No send retries.
+
+File sends check clipboard emptiness before staging and in the worker. Previews skip both checks. Only recorded non-handoff or journaled success permits cleanup. Other outcomes can leave copies. Never send manually.
+
+Receipts report `copy_cleanup: complete` or `copy_cleanup: incomplete`. For incomplete cleanup inspect `copy_directory` and automation status. The send remains verified. Leave the directory untouched. Detected replacements survive, but a same-user swap can race removal.
 
 ## Output
 

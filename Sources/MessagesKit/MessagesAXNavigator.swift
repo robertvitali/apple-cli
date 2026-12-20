@@ -276,6 +276,8 @@ struct MessagesAXNavigator {
 
     func collect(from root: any MessagesAXElement, window: (any MessagesAXElement)? = nil,
                  traversalPolicy: TraversalPolicy = .childrenAndLinks,
+                 requiringChildless leaf: (any MessagesAXElement)? = nil,
+                 observeEdges: ((any MessagesAXElement, [any MessagesAXElement], [any MessagesAXElement]) -> Void)? = nil,
                  deadline: WorkerDeadline,
                  matching predicate: (any MessagesAXElement, String, String?) throws -> Bool) throws -> [any MessagesAXElement] {
         guard maxTraversalNodes > 0, maxTraversalDepth >= 0, maxChildren >= 0 else {
@@ -304,7 +306,16 @@ struct MessagesAXNavigator {
                 matches.append(next)
             }
             try checkMessagesAXDeadline(deadline)
-            let children = try next.children(limit: maxChildren, deadline: deadline)
+            let children: [any MessagesAXElement]
+            if let leaf, next.sameIdentity(as: leaf) {
+                guard try next.relationshipCount(.children, limit: maxChildren, deadline: deadline) == .available(0),
+                      try next.children(limit: 1, deadline: deadline).isEmpty else {
+                    throw MessagesAXRouteDrift(.relationshipCountChanged)
+                }
+                children = []
+            } else {
+                children = try next.children(limit: maxChildren, deadline: deadline)
+            }
             try checkMessagesAXDeadline(deadline)
             guard children.count <= maxChildren else { throw MessagesAXNavigationError.traversalLimit }
             var relationships = children
@@ -314,6 +325,9 @@ struct MessagesAXNavigator {
                 try checkMessagesAXDeadline(deadline)
                 guard linked.count <= remaining else { throw MessagesAXNavigationError.traversalLimit }
                 relationships += linked
+                observeEdges?(next, children, linked)
+            } else {
+                observeEdges?(next, children, [])
             }
             for candidate in relationships {
                 let known = try discovered.contains { entry in

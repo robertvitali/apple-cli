@@ -20,6 +20,23 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- [`apple messages reply send`](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/reply/send.md)
+  supports group text and file replies. Supply an existing child GUID as
+  `--witness-reply-guid` and the full roster as repeated `--expected-handle` options.
+- File replies use the native chooser and Send Message on macOS 27.2.1 (26B131)
+  with the exact Messages build listed in the [reply manual](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/reply/send.md).
+  They require an empty clipboard and leave it untouched. The old clipboard-based
+  attachment inspection refuses live use.
+- A receipt requires worker acknowledgment, a clean UI, two matching saved
+  observations in the intended thread, matching file bytes where applicable,
+  and a durable journal record. Nested replies must link to the root. A retained
+  DM panel stays open and prevents verified cleanup. End-to-end native file
+  acknowledgment remains unverified. Inspect the thread after errors. Do not resend.
+
+- Use [`apple messages resolve-group`](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/resolve-group.md)
+  to look up a saved GUID or find groups by roster. If several groups match, choose the intended
+  conversation GUID before replying.
+
 - Read a single Messages thread by conversation GUID, root message GUID, and native part with `apple messages reply read`.
   Pages include reply text and attachment GUIDs.
 
@@ -105,8 +122,6 @@ JSON output are stable per the versioning policy — breaking changes bump
 - Exact message reads now include the independently stored quiet-delivery and
   notification flags. Older databases report `missing-schema` for absent fields.
 - **Exact Messages reads expose native delivery, error and read metadata.** `messages get` and `messages history` add `native_status`, preserving strict integer values and per-field missing, null, malformed and timestamp-sentinel states. Timestamp strings use whole Apple-epoch seconds while raw values and subsecond remainders retain precision. These are native row observations, not per-recipient receipts or send-success proof.
-
-- **Experimental exact Messages replies accept text or one attachment through `apple messages reply send`.** The command resolves an exact message in a direct conversation, previews with `--dry-run`, and requires `--experimental-ui-handoff` to execute. Text uses `--body`, bounded to 2048 UTF-8 bytes; `--file` uses the shared attachment path policy and 25 MiB cap. Attachment success requires a fresh same-chat reply marked sent without a recorded error, strict selected-parent or separately identified thread-root correspondence, matching persisted file content, and clean UI/clipboard restoration. Uncertain sends retain the pending guard and private copy; copy reclamation follows durable success and reports any incomplete cleanup separately. This does not establish recipient delivery or general attachment compatibility. Text replies require a locally successful send status before returning the sent message. Nested targets bind the selected message and its unique single-part root independently. Additive relationship fields distinguish exact-parent proof from native thread-root correspondence; root proof refuses concurrent outgoing rows and never claims a database-proven immediate parent. Dry runs outside test mode can resolve an iMessage group, selected part and thread root, reporting the participant count. Sending requires a direct conversation. Sandbox runs target labeled test content and allowed test recipients. Manual: [`reply send`](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/reply/send.md).
 
 - **`apple messages doctor` now reports status-only Accessibility trust diagnostics alongside its existing Full Disk Access, Messages database and AddressBook checks.** The JSON result includes the current process trust status, fixed `current_process` identity and remediation notes without prompting or changing settings; the text result names the same status, and the command still succeeds when Accessibility is denied. Other launches may have different Accessibility permissions and must check their own status before acting. Manual: [`apple messages doctor`](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/doctor.md).
 
@@ -436,6 +451,22 @@ JSON output are stable per the versioning policy — breaking changes bump
   automation and is not the JSON envelope contract agents key on.
 
 ### BREAKING
+
+- **Eligible `apple messages reply send` calls now send by default.** Use
+  `--dry-run` to preview. The CLI rejects the old `--experimental-ui-handoff`
+  option. Supply `--part-index` to send. Previews and receipts report
+  `experimental: false`. The envelope stays at `schema_version: 1` because
+  the command was unreleased and the envelope shape is unchanged.
+- Direct sends reject SMS and targets with attachments. SMS address
+  previews remain available. Previously, direct execution accepted
+  SMS resolution and matching attachment GUIDs.
+- A child-only link no longer qualifies for a receipt. The saved reply
+  must link to the resolved root and native part.
+- A Reply action alone no longer qualifies an unwitnessed DM. Select a
+  bubble with one matching text area and no competing text or attachments.
+  A witness cannot qualify a root with attachments. See
+  [reply send](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/reply/send.md).
+
 - **`apple notes search` and `apple notes list` refuse an empty `--folder`.** Old shape: an
   empty `--folder ""` was accepted and the command read the WHOLE account with exit 0, while a
   separators-only value (`"///"`) reached Notes.app as a malformed folder reference and failed

@@ -2,6 +2,7 @@ import Foundation
 import AppleKit
 import Darwin
 import CryptoKit
+import os
 
 private protocol ChatRows {
     func rows(_ sql: String, _ binds: [String]) throws -> [SQLiteReader.Row]
@@ -47,7 +48,13 @@ public struct ChatDB {
         home + "/Library/Messages/chat.db"
     }
 
+    // Only the transaction-backed initializer enables this cache. Each fresh observation
+    // must see new malformed join keys, including keys inserted between UI actions.
+    private let snapshotBlobIDs: OSAllocatedUnfairLock<[String: Set<Int64>]>?
     private let reader: any ChatRows
+    // A reply root and its child can share schema and chat metadata only
+    // inside the same pinned read. Never cache message or roster evidence.
+    private var replyReadContext: (chat: ResolvedExactChat, schema: ExactReadSchema)?
     let replyLocation: ReplyDatabaseLocation
     // Internal synthetic-test seam; no command or environment control.
     var beforeNativeEditSummaryRead: (() throws -> Void)?
@@ -75,12 +82,14 @@ public struct ChatDB {
     public init(path: String = ChatDB.defaultPath(), book: AddressBook, copyToTemp: Bool = true,
                 homeDirectoryForTilde: String = FileManager.default.homeDirectoryForCurrentUser.path) throws {
         replyLocation = ReplyDatabaseLocation(path: path, home: homeDirectoryForTilde)
+        snapshotBlobIDs = nil
         self.reader = try SQLiteReader(path: path, copyToTemp: copyToTemp)
         self.book = book
         self.homeDirectoryForTilde = homeDirectoryForTilde
     }
 
     init(replyRead: SQLiteReadTransaction, location: ReplyDatabaseLocation, book: AddressBook) {
+        snapshotBlobIDs = .init(initialState: [:])
         reader = replyRead
         replyLocation = location
         homeDirectoryForTilde = location.home
@@ -1064,6 +1073,15 @@ public struct ChatDB {
             actionBody?.hasLabel(prefix, displayed: body) == true
         }
 
+        func wholeWitnessRootText(part: Int) -> String? {
+            guard let decoded = actionBody, decoded.uniqueActionPart(requested: nil)?.index == part,
+                  let archived = decoded.text, body?.utf8.elementsEqual(archived.utf8) == true else { return nil }
+            return archived
+        }
+        func textForActionPart(_ index: Int) -> String? {
+            actionBody?.textForActionPart(index)
+        }
+
         func uniqueNativeActionPart(requested: Int?) -> NativeMessageParts.NativePart? {
             actionBody?.uniqueActionPart(requested: requested)
         }
@@ -1112,12 +1130,25 @@ public struct ChatDB {
         }
     }
 
+    struct NestedReplyRootPart: Encodable {
+        let range: NativeMessageParts.UTF16Range
+        let digest: String
+
+        init?(part: NativeMessageParts.NativePart, text: String?, body: String?) {
+            guard part.utf16Ranges.count == 1, let range = part.utf16Ranges.first, let text, let body,
+                  text.utf8.elementsEqual(body.utf8) else { return nil }
+            self.range = range
+            self.digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
     struct ExactReplyThreadRoot {
         let message_rowid: Int64
         let message_guid: String
         let native_part: Int
         let part_guid: String?
         let is_from_me: Bool
+        let nestedPart: NestedReplyRootPart?
     }
 
     struct ExactReplyTarget {
@@ -1132,6 +1163,11 @@ public struct ChatDB {
         let is_from_me: Bool
         let thread_root: ExactReplyThreadRoot
         let thread_originator: ExactThreadOriginator
+
+        func matchesConversation(_ other: Self) -> Bool {
+            chat_rowid == other.chat_rowid && chat_guid.map { Data($0.utf8) } == other.chat_guid.map { Data($0.utf8) } &&
+                isGroup == other.isGroup && participants.map { Data($0.utf8) } == other.participants.map { Data($0.utf8) }
+        }
 
         var root_is_from_me: Bool { thread_root.is_from_me }
     }
@@ -1300,22 +1336,38 @@ public struct ChatDB {
         """
 
     private struct ExactReadSchema {
+        let attachmentColumns: Set<String>
         let messageColumns: Set<String>
         let threadOriginatorColumnsAvailable: Bool
     }
 
+    // SQLite may replace malformed UTF-16 while converting a TEXT result
+    // to UTF-8. Preserve the on-disk bytes and the original storage class.
+    private static func replyTextColumn(_ column: String, as name: String) -> String {
+        """
+        typeof(m.\(column))='text' AS \(name)_stored_text,
+        CASE WHEN typeof(m.\(column))='text' THEN CAST(m.\(column) AS BLOB)
+             ELSE m.\(column) END AS \(name)
+        """
+    }
+
     private static func exactMessageSelect(seconds: String = ChatDB.normalizedSecondsSQL,
                                            nanos: String = ChatDB.normalizedNanosecondsSQL,
-                                           membershipJoin: String, schema: ExactReadSchema) -> String {
+                                           membershipJoin: String, schema: ExactReadSchema, replyProof: Bool = false) -> String {
+        func column(_ name: String, as alias: String) -> String {
+            replyProof ? replyTextColumn(name, as: alias) : "m.\(name) AS \(alias)"
+        }
+        let encoding = replyProof ? "\(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding," : ""
         let originatorSelect = schema.threadOriginatorColumnsAvailable
-            ? "m.thread_originator_guid AS thread_originator_guid, m.thread_originator_part AS thread_originator_part"
+            ? [column("thread_originator_guid", as: "thread_originator_guid"),
+               column("thread_originator_part", as: "thread_originator_part")].joined(separator: ", ")
             : "NULL AS thread_originator_guid, NULL AS thread_originator_part"
         return """
-        SELECT m.ROWID AS rowid, m.guid AS message_guid,
+        SELECT m.ROWID AS rowid, \(encoding) \(column("guid", as: "message_guid")),
                CASE WHEN typeof(m.date) = 'integer' THEN m.date END AS date,
                \(seconds) AS normalized_seconds,
                \(nanos) AS normalized_nanoseconds,
-               m.text AS text, m.attributedBody AS attributedBody,
+               \(column("text", as: "text")), m.attributedBody AS attributedBody,
                typeof(m.attributedBody) AS native_mentions_storage_type,
                m.is_from_me AS is_from_me, m.handle_id AS handle_rowid,
                m.service AS service,
@@ -1508,10 +1560,30 @@ public struct ChatDB {
     }
 
     mutating func exactGet(chat selector: ExactChatSelector, message messageSelector: ExactMessageSelector,
-                                   forNativeAction: Bool, includeNativeEditContext: Bool = false,
-                                   includeNativeMentions: Bool = false) throws -> (ResolvedExactChat, ExactMessage) {
-        let schema = try requireExactReadSchema()
-        let chat = try resolveExactChat(selector)
+                           forNativeAction: Bool, replyProof: Bool = false, includeNativeEditContext: Bool = false,
+                           includeNativeMentions: Bool = false) throws -> (ResolvedExactChat, ExactMessage) {
+        let schema: ExactReadSchema
+        let chat: ResolvedExactChat
+        if replyProof, case .rowid(let id) = selector, let prior = replyReadContext, prior.chat.rowid == id {
+            (chat, schema) = prior
+        } else {
+            schema = try requireExactReadSchema()
+            chat = try resolveExactChat(selector)
+            if replyProof, reader is SQLiteReadTransaction { replyReadContext = (chat, schema) }
+        }
+        // Thread identity uses stored attachment GUIDs. Do not probe local
+        // files while checking a root or witness inside the dispatch deadline.
+        let message = try readExactMessage(in: chat, message: messageSelector, schema: schema, forNativeAction: forNativeAction,
+                                           replyProof: replyProof, includeAttachmentPaths: !replyProof,
+                                           includeNativeEditContext: includeNativeEditContext,
+                                           includeNativeMentions: includeNativeMentions)
+        return (chat, message)
+    }
+
+    private mutating func readExactMessage(in chat: ResolvedExactChat, message messageSelector: ExactMessageSelector,
+                                           schema: ExactReadSchema, forNativeAction: Bool, replyProof: Bool,
+                                           includeAttachmentPaths: Bool = true,
+                                           includeNativeEditContext: Bool = false, includeNativeMentions: Bool = false) throws -> ExactMessage {
         let messagePredicate: String
         let bind: String
         switch messageSelector {
@@ -1535,40 +1607,48 @@ public struct ChatDB {
             JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID AND typeof(cmj.chat_id) = 'integer'
             JOIN message m ON m.ROWID = cmj.message_id AND typeof(cmj.message_id) = 'integer'
             """
-        let sql = ChatDB.exactMessageSelect(membershipJoin: membership, schema: schema) + """
+        let sql = ChatDB.exactMessageSelect(membershipJoin: membership, schema: schema, replyProof: replyProof) + """
 
         WHERE c.ROWID = ?1 AND \(messagePredicate)
         LIMIT 1
         """
-        let messages = try shapeExactMessages(rows: reader.rows(sql, [String(chat.rowid), bind]), schema: schema,
+        let rows = try reader.rows(sql, [String(chat.rowid), bind])
+        if replyProof, rows.contains(where: { !strictReplyOwnership($0.values["is_from_me"]).known }) {
+            throw AppleError.validation("reply message authorship is unavailable")
+        }
+        let targetRows = replyProof ? try rows.map { try Self.decodeReplyText($0, requireTextOrNull: true) } : rows
+        let messages = try shapeExactMessages(rows: targetRows, schema: schema,
                                               includeNativeEditContext: includeNativeEditContext,
-                                              includeNativeMentions: includeNativeMentions, forNativeAction: forNativeAction)
+                                              includeNativeMentions: includeNativeMentions, forNativeAction: forNativeAction,
+                                              includeAttachmentPaths: includeAttachmentPaths)
         guard let message = messages.first else {
             throw AppleError.notFound("message is not a member of the selected conversation")
         }
-        return (chat, message)
+        return message
     }
 
     mutating func exactReplyTarget(chat selector: ExactChatSelector,
                                            message messageSelector: ExactMessageSelector,
                                            partIndex: Int? = nil,
-                                           allowingNested: Bool = false, allowingGroupPreview: Bool = false) throws -> ExactReplyTarget {
+                                           allowingNested: Bool = false, allowingGroupTarget: Bool = false) throws -> ExactReplyTarget {
         try exactReplyTargetWithMessage(chat: selector, message: messageSelector, partIndex: partIndex,
-                                        allowingNested: allowingNested, allowingGroupPreview: allowingGroupPreview).target
+                                        allowingNested: allowingNested, allowingGroupTarget: allowingGroupTarget).target
     }
 
     mutating func exactReplyTargetWithMessage(chat selector: ExactChatSelector, message messageSelector: ExactMessageSelector,
-                                              partIndex: Int?, allowingNested: Bool, allowingGroupPreview: Bool) throws
+                                              partIndex: Int?, allowingNested: Bool, allowingGroupTarget: Bool, requiringDirectIMessage: Bool = true) throws
         -> (target: ExactReplyTarget, message: ExactMessage) {
-        let (chat, message) = try exactGet(chat: selector, message: messageSelector, forNativeAction: true)
+        let (chat, message) = try exactGet(chat: selector, message: messageSelector, forNativeAction: true, replyProof: true)
         guard message.selected_chat_rowid == chat.rowid else {
             throw AppleError.validation("reply target message is not in the selected conversation")
         }
         let strictTarget = try exactReplyTargetEvidence(chatRowid: chat.rowid, messageRowid: message.rowid,
-                                                      allowingGroupPreview: allowingGroupPreview)
-        let participants = strictTarget.isGroup
-            ? try groupReplyParticipants(chatRowid: chat.rowid)
-            : try exactParticipantHandles(chatRowid: chat.rowid)
+                                                      allowingGroupTarget: allowingGroupTarget, requiringDirectIMessage: requiringDirectIMessage)
+        guard try exactReplyGUIDRowid(strictTarget.chatGUID, in: .chat) == chat.rowid,
+              try exactReplyGUIDRowid(strictTarget.messageGUID) == message.rowid else {
+            throw AppleError.validation("reply GUIDs must identify the exact conversation and message")
+        }
+        let participants = try exactReplyParticipants(chatRowid: chat.rowid)
         guard strictTarget.isGroup || participants.count == 1 else {
             throw AppleError.validation("reply target direct conversation must have exactly one participant")
         }
@@ -1585,15 +1665,10 @@ public struct ChatDB {
         let partGUID = message.native_parts?.first(where: { $0.index == nativePart })?.attachment_guid
         let root: ExactReplyThreadRoot
         if isRoot {
-            if strictTarget.isGroup {
-                guard try exactReplyGUIDRowid(strictTarget.messageGUID) == message.rowid else {
-                    throw AppleError.validation("group reply target identity is ambiguous")
-                }
-                try validateNestedReplyMembership(chatRowid: chat.rowid, messageRowid: message.rowid,
-                                                  requiringUnlinkedRoot: true)
-            }
+            try validateNestedReplyMembership(chatRowid: chat.rowid, messageRowid: message.rowid,
+                                              requiringUnlinkedRoot: true)
             root = ExactReplyThreadRoot(message_rowid: message.rowid, message_guid: strictTarget.messageGUID,
-                                       native_part: nativePart, part_guid: partGUID, is_from_me: strictTarget.isFromMe)
+                                       native_part: nativePart, part_guid: partGUID, is_from_me: strictTarget.isFromMe, nestedPart: nil)
         } else {
             guard message.uniqueNativeActionPart(requested: nil) != nil,
                   message.thread_originator.reason == "available",
@@ -1602,9 +1677,6 @@ public struct ChatDB {
                   !rootGUID.utf8.elementsEqual(strictTarget.messageGUID.utf8) else {
                 throw AppleError.validation("nested reply target relationship is unsupported")
             }
-            guard try exactReplyGUIDRowid(strictTarget.messageGUID) == message.rowid else {
-                throw AppleError.validation("nested reply target identity is ambiguous")
-            }
             try validateNestedReplyMembership(chatRowid: chat.rowid, messageRowid: message.rowid,
                                               requiringUnlinkedRoot: false)
             let rootRowid = try exactReplyGUIDRowid(rootGUID)
@@ -1612,16 +1684,17 @@ public struct ChatDB {
                 throw AppleError.validation("nested reply target cannot reference itself")
             }
             // Resolve exactly one ancestor, never recurse or search by message text.
-            let (_, rootMessage) = try exactGet(chat: .rowid(chat.rowid), message: .rowid(rootRowid), forNativeAction: true)
+            let (_, rootMessage) = try exactGet(chat: .rowid(chat.rowid), message: .rowid(rootRowid), forNativeAction: true, replyProof: true)
             let strictRoot = try exactReplyTargetEvidence(chatRowid: chat.rowid, messageRowid: rootRowid,
-                                                          allowingGroupPreview: allowingGroupPreview)
+                                                          allowingGroupTarget: allowingGroupTarget, requiringDirectIMessage: requiringDirectIMessage)
             try validateNestedReplyMembership(chatRowid: chat.rowid, messageRowid: rootRowid,
                                               requiringUnlinkedRoot: true)
             guard strictRoot.messageGUID.utf8.elementsEqual(rootGUID.utf8),
                   strictRoot.chatGUID.utf8.elementsEqual(strictTarget.chatGUID.utf8),
                   rootMessage.thread_originator.available,
                   rootMessage.thread_originator.reason == "no-linkage",
-                  rootMessage.uniqueNativeActionPart(requested: nil) != nil else {
+                  let rootActionPart = rootMessage.uniqueNativeActionPart(requested: nil),
+                  let evidence = NestedReplyRootPart(part: rootActionPart, text: rootMessage.textForActionPart(rootPart), body: rootMessage.body) else {
                 throw AppleError.validation("nested reply target requires a unique single-part thread root")
             }
             let resolvedRootPart = try resolveExactReplyPart(rootMessage, requested: rootPart,
@@ -1629,7 +1702,7 @@ public struct ChatDB {
             root = ExactReplyThreadRoot(message_rowid: rootRowid, message_guid: strictRoot.messageGUID,
                                        native_part: resolvedRootPart,
                                        part_guid: rootMessage.native_parts?.first(where: { $0.index == resolvedRootPart })?.attachment_guid,
-                                       is_from_me: strictRoot.isFromMe)
+                                       is_from_me: strictRoot.isFromMe, nestedPart: evidence)
         }
         let target = ExactReplyTarget(chat_rowid: chat.rowid,
                                 chat_guid: strictTarget.chatGUID,
@@ -1644,24 +1717,22 @@ public struct ChatDB {
         return (target, message)
     }
 
-    private func exactReplyGUIDRowid(_ guid: String) throws -> Int64 {
-        let rows = try reader.rows("SELECT ROWID AS rowid, guid FROM message WHERE guid = ?1 LIMIT 2", [guid])
-        guard rows.count == 1,
-              case .integer(let rowid)? = rows[0].values["rowid"], rowid > 0,
-              case .text(let storedGUID)? = rows[0].values["guid"],
-              storedGUID.utf8.elementsEqual(guid.utf8) else {
-            throw AppleError.validation("nested reply message GUID must identify one exact message")
+    func exactReplyGUIDRowid(_ guid: String, in table: MessagesNativeTargetLookup.GUIDTable = .message) throws -> Int64 {
+        guard let rowid = try threadGUIDRowid(guid, in: table) else {
+            throw AppleError.validation("reply \(table.rawValue) GUID must identify one exact row")
         }
         return rowid
     }
 
     private func validateNestedReplyMembership(chatRowid: Int64, messageRowid: Int64,
-                                              requiringUnlinkedRoot: Bool) throws {
+                                              requiringUnlinkedRoot: Bool, requiringIMessage: Bool = false) throws {
+        try requireUnambiguousReplyMessageKey(messageRowid)
         // Keep malformed competing edges visible until their storage types are checked.
         let predicate = MessagesNativeTargetLookup.membershipPredicate(column: "cmj.message_id", id: messageRowid)
         let rows = try reader.rows("""
             SELECT cmj.chat_id AS join_chat_id, cmj.message_id AS join_message_id,
-                   m.thread_originator_guid, m.thread_originator_part
+                   m.thread_originator_guid, m.thread_originator_part,
+                   typeof(m.service)='text' AND CAST(m.service AS BLOB)=CAST('iMessage' AS BLOB) AS imessage
             FROM chat_message_join cmj
             LEFT JOIN message m ON m.ROWID = cmj.message_id
             WHERE \(predicate)
@@ -1672,6 +1743,9 @@ public struct ChatDB {
               case .integer(let joinedMessage)? = rows[0].values["join_message_id"], joinedMessage == messageRowid else {
             throw AppleError.validation("nested reply message must belong to exactly one conversation")
         }
+        if requiringIMessage, rows[0].values["imessage"] != .integer(1) {
+            throw AppleError.validation("The witness must be an iMessage belonging exclusively to the selected conversation.")
+        }
         if requiringUnlinkedRoot {
             guard case .null? = rows[0].values["thread_originator_guid"],
                   case .null? = rows[0].values["thread_originator_part"] else {
@@ -1680,14 +1754,46 @@ public struct ChatDB {
         }
     }
 
+    func exactReplyHasNoAttachments(messageRowid: Int64, expectedText: String? = nil) throws -> Bool {
+        guard try !threadBlobJoinIDs(table: "message_attachment_join", column: "message_id").contains(messageRowid) else { return false }
+        let membership = MessagesNativeTargetLookup.membershipPredicate(column: "message_id", id: messageRowid)
+        // A legacy NULL cache flag supplies no evidence either way. A positive
+        // or malformed flag contradicts a text-only result even without a join.
+        let rows = try reader.rows("""
+            SELECT attributedBody AS archive FROM message WHERE message.ROWID=CAST(?1 AS INTEGER)
+              AND (cache_has_attachments IS NULL OR
+                   (typeof(cache_has_attachments)='integer' AND cache_has_attachments=0))
+              AND NOT EXISTS (SELECT 1 FROM message_attachment_join WHERE \(membership))
+            """, [String(messageRowid)])
+        guard rows.count == 1 else { return false }
+        switch rows[0].values["archive"] {
+        case .null?: return expectedText == nil
+        case .blob(let archive)?:
+            let decoded = NativeMessageParts.decode(archive, requireExactText: true)
+            guard let parts = decoded.nativeParts, decoded.nativePartsAvailable,
+                  decoded.text?.unicodeScalars.contains("\u{fffc}") == false else { return false }
+            if let expectedText {
+                guard let text = decoded.text, text.utf8.elementsEqual(expectedText.utf8),
+                      let part = decoded.uniqueActionPart(requested: nil) else { return false }
+                return part.attachmentGUID == nil
+            }
+            return parts.allSatisfy { $0.attachmentGUID == nil }
+        default: return false
+        }
+    }
+
     /// Verify the receipt's emitted identifiers and sole conversation in one database observation.
     func exactReplyResultBelongsToChat(messageRowid: Int64, guid: String, chatRowid: Int64) throws -> Bool {
         guard messageRowid > 0, chatRowid > 0, !guid.isEmpty, !guid.utf8.contains(0) else { return false }
+        guard try !threadBlobJoinIDs(table: "chat_message_join", column: "message_id").contains(messageRowid) else { return false }
         let membership = MessagesNativeTargetLookup.membershipPredicate(column: "message_id", id: messageRowid)
         let rows = try reader.rows("""
             SELECT (
-                SELECT count(*) = 1 AND min(id) = CAST(?1 AS INTEGER)
-                FROM (SELECT ROWID AS id FROM message WHERE guid = ?3 COLLATE BINARY LIMIT 2)
+                SELECT count(*) = 1 AND min(id) = CAST(?1 AS INTEGER) AND min(kind) = 'text' AND min(imessage) = 1
+                FROM (SELECT ROWID AS id, typeof(guid) AS kind,
+                             typeof(service)='text' AND CAST(service AS BLOB)=CAST('iMessage' AS BLOB) AS imessage
+                      FROM message
+                      WHERE \(MessagesNativeTargetLookup.guidBytesPredicate(for: guid, parameter: 3)) LIMIT 2)
             ) AS exact_message, (
                 SELECT count(*) = 1 AND min(exact_edge) = 1 FROM (
                     SELECT typeof(message_id) = 'integer' AND typeof(chat_id) = 'integer'
@@ -1695,14 +1801,32 @@ public struct ChatDB {
                     FROM chat_message_join WHERE \(membership) LIMIT 2
                 )
             ) AS exclusive_membership
-            """, [String(messageRowid), String(chatRowid), guid])
+            """, [String(messageRowid), String(chatRowid), guid], trailingBlob: Data(guid.utf8))
         return rows.first?.values["exact_message"] == .integer(1)
             && rows.first?.values["exclusive_membership"] == .integer(1)
     }
 
-    func exactReplyHighwater(chatRowid: Int64) throws -> Int64 {
+    /// A concurrent outgoing row prevents attributing the observed reply to this command.
+    func isSoleFreshOutgoingReply(_ rowid: Int64, after highwater: Int64) throws -> Bool {
+        let rows = try reader.rows("""
+            SELECT ROWID AS id FROM message
+            WHERE ROWID > CAST(?1 AS INTEGER)
+              AND (typeof(is_from_me) != 'integer' OR is_from_me != 0)
+            ORDER BY ROWID LIMIT 2
+            """, [String(highwater)])
+        return rows.count == 1 && rows[0].values["id"] == .integer(rowid)
+    }
+
+    func requireExactReplySendSchema(includesFile: Bool) throws {
+        _ = try requiredColumns("message", ["is_sent", "error", "cache_has_attachments"])
+        if includesFile {
+            _ = try requiredColumns("attachment", ["ROWID", "guid", "filename", "total_bytes"])
+        }
+    }
+
+    func exactReplyHighwater(chatRowid: Int64, includesFile: Bool = false) throws -> Int64 {
         guard chatRowid > 0 else { throw AppleError.validation("chatRowid must be > 0") }
-        _ = try requiredColumns("message", ["is_sent", "error"])
+        try requireExactReplySendSchema(includesFile: includesFile)
         try validateExactReplyMembershipEvidence(chatRowid: chatRowid)
         // A previously stored message can acquire its chat membership after dispatch.
         let rows = try reader.rows("SELECT COALESCE(MAX(ROWID), 0) AS max_rowid FROM message")
@@ -1718,7 +1842,8 @@ public struct ChatDB {
         try validateExactReplyMembershipEvidence(chatRowid: chatRowid)
         let schema = try requireExactReadSchema()
         let originatorSelect = schema.threadOriginatorColumnsAvailable
-            ? "m.thread_originator_guid AS thread_originator_guid, m.thread_originator_part AS thread_originator_part"
+            ? [Self.replyTextColumn("thread_originator_guid", as: "thread_originator_guid"),
+               Self.replyTextColumn("thread_originator_part", as: "thread_originator_part")].joined(separator: ", ")
             : "NULL AS thread_originator_guid, NULL AS thread_originator_part"
         // Read status in the same scan as the reply identity and body. A malformed
         // value can be arbitrarily large, so only project stored integers.
@@ -1727,7 +1852,8 @@ public struct ChatDB {
                 + "CASE WHEN typeof(m.error)='integer' THEN m.error END AS error"
             : "NULL AS is_sent, NULL AS error"
         let rows = try reader.rows("""
-            SELECT m.ROWID AS rowid, m.guid AS message_guid, m.text AS text,
+            SELECT m.ROWID AS rowid, \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding,
+                   \(Self.replyTextColumn("guid", as: "message_guid")), \(Self.replyTextColumn("text", as: "text")),
                    m.attributedBody AS attributedBody, m.is_from_me AS is_from_me,
                    \(sendStatus), \(originatorSelect), cmj.chat_id AS join_chat_id,
                    cmj.message_id AS join_message_id, c.ROWID AS selected_chat_rowid
@@ -1967,6 +2093,9 @@ public struct ChatDB {
                                                                  attachment_sha256: nil, attachment_size: nil)
         case .row(let row):
             guard row.totalBytes == expectedAttachmentSize else { return attachmentReplyUncertain("attachment-content-mismatch") }
+            guard try replyArchiveMatchesFile(messageID: match.rowid, fileGUID: row.attachmentGUID) else {
+                return attachmentReplyUncertain("attachment-archive-mismatch")
+            }
             let proof = try verifyAttachmentFile(filename: row.filename, expectedSHA256: expectedAttachmentSHA256,
                                                  expectedSize: expectedAttachmentSize, checkpoint: checkpoint)
             switch proof {
@@ -2025,6 +2154,19 @@ public struct ChatDB {
         return body.isEmpty || body == "\u{fffc}" || body == "\u{fffc}\n"
     }
 
+    private func replyArchiveMatchesFile(messageID: Int64, fileGUID: String) throws -> Bool {
+        let rows = try reader.rows("SELECT attributedBody AS archive FROM message WHERE ROWID=CAST(?1 AS INTEGER)", [String(messageID)])
+        guard rows.count == 1 else { return false }
+        switch rows[0].values["archive"] {
+        case .blob(let data)?:
+            let decoded = NativeMessageParts.decode(data, requireExactText: true)
+            guard let text = decoded.text, !text.isEmpty, Self.attachmentReplyBodyIsEmptyOrMarker(text),
+                  let part = decoded.uniqueActionPart(requested: nil), let guid = part.attachmentGUID else { return false }
+            return guid.utf8.elementsEqual(fileGUID.utf8)
+        default: return false
+        }
+    }
+
     private struct ExactReplyAttachmentJoinRow {
         let attachmentRowid: Int64
         let attachmentGUID: String
@@ -2041,6 +2183,9 @@ public struct ChatDB {
     private func exactSingleAttachmentJoin(forMessageRowid messageRowid: Int64) throws -> ExactReplyAttachmentJoinResult {
         _ = try requiredColumns("message_attachment_join", ["message_id", "attachment_id"])
         let membership = MessagesNativeTargetLookup.membershipPredicate(column: "message_id", id: messageRowid)
+        guard try !threadBlobJoinIDs(table: "message_attachment_join", column: "message_id").contains(messageRowid) else {
+            return .uncertain("malformed-attachment-join")
+        }
         let joinRows = try reader.rows("""
             SELECT message_id, attachment_id
             FROM message_attachment_join
@@ -2056,8 +2201,9 @@ public struct ChatDB {
         }
         _ = try requiredColumns("attachment", ["ROWID", "guid", "filename", "total_bytes"])
         let rows = try reader.rows("""
-            SELECT ROWID AS attachment_rowid, guid AS attachment_guid,
-                   filename AS attachment_filename, total_bytes
+            SELECT ROWID AS attachment_rowid, \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS encoding,
+                   CASE WHEN typeof(guid)='text' THEN CAST(guid AS BLOB) END AS attachment_guid,
+                   CASE WHEN typeof(filename)='text' THEN CAST(filename AS BLOB) END AS attachment_filename, total_bytes
             FROM attachment
             WHERE ROWID = CAST(?1 AS INTEGER)
             LIMIT 2
@@ -2066,10 +2212,20 @@ public struct ChatDB {
               case .integer(let storedRowid)? = row.values["attachment_rowid"], storedRowid == attachmentRowid else {
             return .uncertain("malformed-attachment-join")
         }
-        guard case .text(let guid)? = row.values["attachment_guid"], !guid.isEmpty,
-              case .text(let filename)? = row.values["attachment_filename"], !filename.isEmpty,
+        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["encoding"])
+        guard let guid = try? encoding.exactText(row.values["attachment_guid"]), !guid.isEmpty,
+              let filename = try? encoding.exactText(row.values["attachment_filename"]), !filename.isEmpty,
               case .integer(let totalBytesRaw)? = row.values["total_bytes"], totalBytesRaw >= 1, totalBytesRaw <= Int64(AttachmentSource.maxBytes) else {
             return .uncertain("malformed-attachment-row")
+        }
+        let possibleOwners = try threadBlobJoinIDs(table: "message_attachment_join", column: "attachment_id")
+        do {
+            guard try replyAttachmentHasUniqueOwner(guid: guid, attachmentID: attachmentRowid, messageID: messageRowid,
+                                                    ownersByAttachment: possibleOwners) else {
+                return .uncertain("ambiguous-attachment-ownership")
+            }
+        } catch let error as AppleError where error.type == AppleErrorType.validation {
+            return .uncertain("ambiguous-attachment-ownership")
         }
         return .row(ExactReplyAttachmentJoinRow(attachmentRowid: attachmentRowid, attachmentGUID: guid,
                                                filename: filename, totalBytes: Int(totalBytesRaw)))
@@ -2348,39 +2504,126 @@ public struct ChatDB {
         return handles
     }
 
-    private func groupReplyParticipants(chatRowid: Int64) throws -> [String] {
+    struct GroupCandidate: Encodable {
+        let chat_rowid: Int64
+        let chat_guid: String?
+        let display_name: String?
+        let participants: [String]
+        let last_activity: Date?
+    }
+
+    /// Resolve the roster before consulting history. Only matching groups need a recency lookup.
+    func groupCandidates(guid: String?, name: String?, handles: [String]) throws -> [GroupCandidate] {
+        _ = try requiredColumns("chat", ["ROWID", "guid", "display_name", "style", "service_name"])
+        _ = try requiredColumns("handle", ["ROWID", "id"])
+        _ = try requiredColumns("message", ["ROWID", "date"])
+        _ = try requiredColumns("chat_message_join", ["chat_id", "message_id"])
+        _ = try requiredColumns("chat_handle_join", ["chat_id", "handle_id"])
+        let filter = guid == nil ? "" : " AND " + Self.exactSelectorGUIDPredicate
+        let rows = try reader.rows("""
+            SELECT ROWID AS chat_id, guid,
+                   \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding,
+                   CASE WHEN typeof(display_name)='text' THEN CAST(display_name AS BLOB) END AS name_bytes
+            FROM chat
+            WHERE typeof(style)='integer' AND style=43 AND service_name='iMessage' COLLATE BINARY\(filter)
+            ORDER BY ROWID
+            """, guid.map { [$0] } ?? [])
+        let selected = try rows.compactMap { row -> (id: Int64, guid: String?, displayName: String?)? in
+            let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["text_encoding"])
+            let displayName = try? encoding.exactText(row.values["name_bytes"])
+            if let name, displayName?.caseInsensitiveCompare(name) != .orderedSame { return nil }
+            return (try requiredPositiveRowid(row, "chat_id"), row.text("guid"), displayName)
+        }
+        let ids = selected.map(\.id)
+        let byChat = handles.isEmpty ? [:] : try exactChatParticipants(chatIds: ids)
+        func matches(_ roster: [String]) -> Bool {
+            handles.count == roster.count && handles.allSatisfy { handle in
+                roster.filter { Send.isAllowlisted($0, among: [handle]) }.count == 1
+            }
+        }
+        var candidates: [(group: GroupCandidate, seconds: Int64, nanos: Int64)] = []
+        var checkedPinnedHandleSchema = false
+        for group in selected {
+            let id = group.id
+            if !handles.isEmpty && !matches(byChat[id] ?? []) { continue }
+            if !checkedPinnedHandleSchema {
+                try validateReplyHandleSchema()
+                checkedPinnedHandleSchema = reader is SQLiteReadTransaction
+            }
+            let roster = try readReplyRoster(chatRowid: id)
+            if !handles.isEmpty && !matches(roster) { continue }
+            let latest = try reader.rows("""
+                SELECT m.date AS date, \(Self.normalizedSecondsSQL) AS seconds, \(Self.normalizedNanosecondsSQL) AS nanos
+                FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id
+                WHERE j.chat_id=CAST(?1 AS INTEGER) AND typeof(j.chat_id)='integer'
+                  AND typeof(j.message_id)='integer' AND typeof(m.date)='integer'
+                ORDER BY seconds DESC, nanos DESC LIMIT 1
+                """, [String(id)]).first
+            let candidate = GroupCandidate(chat_rowid: id, chat_guid: group.guid, display_name: group.displayName,
+                participants: roster, last_activity: latest?.int("date").map(MessageTime.date(fromRaw:)))
+            candidates.append((candidate, latest?.int("seconds") ?? .min, latest?.int("nanos") ?? 0))
+        }
+        return candidates.sorted {
+            if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
+            if $0.nanos != $1.nanos { return $0.nanos > $1.nanos }
+            let left = $0.group.chat_guid ?? "", right = $1.group.chat_guid ?? ""
+            return left == right ? $0.group.chat_rowid < $1.group.chat_rowid : left < right
+        }.map(\.group)
+    }
+
+    func hasExactGroupAddress(_ candidate: GroupCandidate) throws -> Bool {
+        guard let guid = candidate.chat_guid, guid.utf8.count <= 512, safeReactionTargetGUID(guid) else { return false }
+        return try exactReplyGUIDRowid(guid, in: .chat) == candidate.chat_rowid
+    }
+
+    func exactReplyParticipants(chatRowid: Int64) throws -> [String] {
+        try validateReplyHandleSchema()
+        return try readReplyRoster(chatRowid: chatRowid)
+    }
+
+    private func validateReplyHandleSchema() throws {
         // A declared _rowid_ (including a generated one) can redirect a join to another handle.
         let columns = try reader.schemaRows(.columns, table: "handle")
-        guard !columns.contains(where: { $0.text("name")?.lowercased() == "_rowid_" }) else { throw AppleError.validation("group reply handle identity is ambiguous") }
+        guard !columns.contains(where: { $0.text("name")?.lowercased() == "_rowid_" }) else { throw AppleError.validation("reply handle identity is ambiguous") }
+    }
+
+    private func readReplyRoster(chatRowid: Int64) throws -> [String] {
+        guard try !threadBlobJoinIDs(table: "chat_handle_join", column: "chat_id").contains(chatRowid) else {
+            throw AppleError.validation("reply participant identity is incomplete or ambiguous")
+        }
         let predicate = MessagesNativeTargetLookup.membershipPredicate(column: "j.chat_id", id: chatRowid)
         let rows = try reader.rows("""
             SELECT j.chat_id, j.handle_id, h._rowid_ AS owner,
-                   CASE WHEN typeof(h.id)='text' AND length(CAST(h.id AS BLOB)) BETWEEN 1 AND 512
+                   \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding,
+                   CASE WHEN typeof(h.id)='text' AND length(CAST(h.id AS BLOB))
+                             BETWEEN 1 AND 512 * length(\(MessagesNativeTargetLookup.StoredTextEncoding.probe))
                         THEN CAST(h.id AS BLOB) END AS address
             FROM chat_handle_join j LEFT JOIN handle h ON h._rowid_=j.handle_id
             WHERE \(predicate) LIMIT 33
             """, [String(chatRowid)])
         guard (1...32).contains(rows.count) else {
-            throw AppleError.validation("group reply participants are missing or exceed the preview limit")
+            throw AppleError.validation("reply participants are missing or exceed the 32-participant limit")
         }
+        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: rows[0].values["text_encoding"])
         var addresses = Set<Data>()
         return try rows.map { row in
             guard row.values["chat_id"] == .integer(chatRowid),
                   case .integer(let id)? = row.values["handle_id"], id > 0, row.values["owner"] == .integer(id),
                   case .blob(let bytes)? = row.values["address"], addresses.insert(bytes).inserted,
-                  let address = try MessagesAttachmentSnapshot.exactText(row.values["address"]),
+                  let address = try encoding.exactText(row.values["address"]), address.utf8.count <= 512,
                   !address.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-                throw AppleError.validation("group reply participant identity is incomplete or ambiguous")
+                throw AppleError.validation("reply participant identity is incomplete or ambiguous")
             }
             return address
-        }
+        }.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
     }
 
     private func exactReplyTargetEvidence(chatRowid: Int64, messageRowid: Int64,
-                                          allowingGroupPreview: Bool) throws -> (chatGUID: String, messageGUID: String, isFromMe: Bool, isGroup: Bool) {
+                                          allowingGroupTarget: Bool, requiringDirectIMessage: Bool) throws -> (chatGUID: String, messageGUID: String, isFromMe: Bool, isGroup: Bool) {
         let rows = try reader.rows("""
             SELECT c.guid AS chat_guid, c.style AS chat_style,
-                   c.service_name = 'iMessage' COLLATE BINARY AND m.service = 'iMessage' COLLATE BINARY AS imessage,
+                   typeof(c.service_name)='text' AND CAST(c.service_name AS BLOB)=CAST('iMessage' AS BLOB)
+                       AND typeof(m.service)='text' AND CAST(m.service AS BLOB)=CAST('iMessage' AS BLOB) AS imessage,
                    m.guid AS message_guid, m.is_from_me AS is_from_me,
                    cmj.chat_id AS join_chat_id, cmj.message_id AS join_message_id
             FROM chat_message_join cmj
@@ -2401,13 +2644,16 @@ public struct ChatDB {
             throw AppleError.validation("reply target chat is missing a strict GUID")
         }
         let isGroup = row.values["chat_style"] == .integer(ChatDB.groupChatStyle)
-        if isGroup && allowingGroupPreview {
-            guard row.values["imessage"] == .integer(1), chatGUID.utf8.count <= 512, safeReactionTargetGUID(chatGUID),
-                  try chatGUIDIdentifiesSelectedChat(chatGUID, chatRowid: chatRowid) else {
-                throw AppleError.validation("group reply preview requires an exact iMessage conversation and message")
+        if isGroup && allowingGroupTarget {
+            guard row.values["imessage"] == .integer(1), chatGUID.utf8.count <= 512, safeReactionTargetGUID(chatGUID) else {
+                throw AppleError.validation("a group reply requires an exact iMessage conversation and message")
             }
+        } else if isGroup {
+            throw AppleError.validation("Use messages resolve-group and messages reply read to select a group thread. Group sends require --witness-reply-guid and the full --expected-handle roster outside test mode.")
         } else if row.values["chat_style"] != .integer(ChatDB.directChatStyle) {
             throw AppleError.validation("reply target must be in a supported direct conversation")
+        } else if requiringDirectIMessage && row.values["imessage"] != .integer(1) {
+            throw AppleError.validation("a direct reply requires an exact iMessage conversation and message")
         }
         guard case .text(let messageGUID)? = row.values["message_guid"], !messageGUID.isEmpty else {
             throw AppleError.validation("reply target message is missing a strict GUID")
@@ -2436,9 +2682,24 @@ public struct ChatDB {
         }
     }
 
+    private static func decodeReplyText(_ row: SQLiteReader.Row, requireTextOrNull: Bool) throws -> SQLiteReader.Row {
+        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["text_encoding"])
+        var values = row.values
+        for key in ["message_guid", "text", "thread_originator_guid", "thread_originator_part"] {
+            if values[key + "_stored_text"] == .integer(1) {
+                guard let text = try encoding.exactText(values[key]) else { throw SQLiteReadTransaction.Failure.invalidText }
+                values[key] = .text(text)
+            } else if requireTextOrNull && values[key] != .null {
+                throw AppleError.validation("reply target requires stored text or NULL")
+            }
+        }
+        return SQLiteReader.Row(values: values)
+    }
+
     private mutating func shapeExactReplyRows(_ rows: [SQLiteReader.Row], chatRowid: Int64,
                                               schema: ExactReadSchema) throws -> [ExactReplyRow] {
-        try rows.map { row in
+        try rows.map { stored in
+            let row = try Self.decodeReplyText(stored, requireTextOrNull: false)
             let rowid = try requiredStrictInteger(row, "rowid")
             guard case .integer(let joinedChat)? = row.values["join_chat_id"], joinedChat == chatRowid,
                   case .integer(let joinedMessage)? = row.values["join_message_id"], joinedMessage == rowid else {
@@ -2930,9 +3191,10 @@ public struct ChatDB {
     private mutating func shapeExactMessages(rows: [SQLiteReader.Row], schema: ExactReadSchema,
                                             includeNativeEditContext: Bool = false,
                                             includeNativeMentions: Bool = false,
-                                            forNativeAction: Bool = false) throws -> [ExactMessage] {
+                                            forNativeAction: Bool = false,
+                                            includeAttachmentPaths: Bool = true) throws -> [ExactMessage] {
         let ids = try rows.map { try requiredPositiveRowid($0, "rowid") }
-        let attachments = try strictAttachmentsByMessage(ids: ids)
+        let attachments = try strictAttachmentsByMessage(ids: ids, schema: schema, includePaths: includeAttachmentPaths)
         var out: [ExactMessage] = []
         var editBudget = NativeEditContextRead.Budget()
         var mentionBudget = NativeMentionsRead.Budget()
@@ -3092,14 +3354,23 @@ public struct ChatDB {
         return (nil, ExactBodyAvailability(status: "empty", reason: "no text, attributedBody, or attachments"))
     }
 
-    private func strictAttachmentsByMessage(ids: [Int64]) throws -> [Int64: [Attachment]] {
+    private func strictAttachmentsByMessage(ids: [Int64], schema: ExactReadSchema, includePaths: Bool) throws -> [Int64: [Attachment]] {
         guard !ids.isEmpty else { return [:] }
-        let columns = try requiredColumns("attachment", ["ROWID"])
-        _ = try requiredColumns("message_attachment_join", ["message_id", "attachment_id"])
+        let columns: Set<String>
+        if reader is SQLiteReadTransaction {
+            columns = schema.attachmentColumns
+        } else {
+            // Ordinary reads can see schema changes between statements.
+            columns = try requiredColumns("attachment", ["ROWID"])
+            _ = try requiredColumns("message_attachment_join", ["message_id", "attachment_id"])
+        }
+        // A thread page verifies attachment GUIDs entirely in SQLite. Omitting
+        // filenames also keeps local filesystem probes out of its transaction.
+        let projectedColumns = includePaths ? columns : columns.subtracting(["filename"])
         let selectedColumns = [
             "guid", "filename", "mime_type", "uti", "transfer_name", "total_bytes",
             "is_sticker", "hide_attachment"
-        ].map { attachmentSelect(column: $0, available: columns) }.joined(separator: ",\n                       ")
+        ].map { attachmentSelect(column: $0, available: projectedColumns) }.joined(separator: ",\n                       ")
         var out: [Int64: [Attachment]] = [:]
         for chunk in ChatDB.idChunks(ids) {
             let placeholders = chunk.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
@@ -3198,8 +3469,9 @@ public struct ChatDB {
         _ = try requiredColumns("chat_handle_join", ["chat_id", "handle_id"])
         _ = try requiredColumns("handle", ["ROWID", "id"])
         _ = try requiredColumns("message_attachment_join", ["message_id", "attachment_id"])
-        _ = try requiredColumns("attachment", ["ROWID"])
+        let attachmentColumns = try requiredColumns("attachment", ["ROWID"])
         return ExactReadSchema(
+            attachmentColumns: attachmentColumns,
             messageColumns: messageColumns,
             threadOriginatorColumnsAvailable: messageColumns.isSuperset(of: [
                 "thread_originator_guid", "thread_originator_part",
@@ -3536,6 +3808,27 @@ public struct ChatDB {
 }
 
 extension ChatDB {
+    /// The caller holds one bounded read transaction for root selection, enumeration and membership checks.
+    /// Resolves the saved child used by either a group or a witnessed DM.
+    mutating func replyThreadWitness(chatID: Int64, rootGUID: String, part: Int, childGUID: String) throws -> (rowID: Int64, body: String, isFromMe: Bool) {
+        let id = try exactReplyGUIDRowid(try validateOpaqueGUID(childGUID, name: "witness-reply-guid"))
+        // The pinned GUID lookup already proved exclusive text ownership.
+        // Check service and strict membership together in this same snapshot.
+        try validateNestedReplyMembership(chatRowid: chatID, messageRowid: id, requiringUnlinkedRoot: false,
+                                          requiringIMessage: true)
+        if !(reader is SQLiteReadTransaction),
+           try !exactReplyResultBelongsToChat(messageRowid: id, guid: childGUID, chatRowid: chatID) {
+            throw AppleError.validation("The witness must be an iMessage belonging exclusively to the selected conversation.")
+        }
+        let (_, reply) = try exactGet(chat: .rowid(chatID), message: .rowid(id), forNativeAction: true, replyProof: true)
+        guard reply.message_guid?.utf8.elementsEqual(childGUID.utf8) == true, reply.thread_originator.available,
+              reply.thread_originator.message_guid?.utf8.elementsEqual(rootGUID.utf8) == true,
+              reply.thread_originator.native_part == part, let body = reply.body else {
+            throw AppleError.validation("The witness must be an existing text reply to this exact root and part.")
+        }
+        return (id, body, reply.is_from_me)
+    }
+
     private func threadGUIDRowid(_ guid: String, in table: MessagesNativeTargetLookup.GUIDTable = .message) throws -> Int64? {
         guard !guid.isEmpty, !guid.utf8.contains(0) else {
             throw AppleError.validation("reply GUID is empty or contains NUL")
@@ -3554,34 +3847,13 @@ extension ChatDB {
         return rowid
     }
 
-    // Read stored text as bytes: SQLite's UTF-16-to-UTF-8 conversion can replace malformed units.
-    private static func replyTextColumn(_ column: String, as name: String) -> String {
-        """
-        typeof(m.\(column))='text' AS \(name)_stored_text,
-        CASE WHEN typeof(m.\(column))='text' THEN CAST(m.\(column) AS BLOB)
-             ELSE m.\(column) END AS \(name)
-        """
-    }
-
-    private static func decodeReplyText(_ row: SQLiteReader.Row) throws -> SQLiteReader.Row {
-        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["text_encoding"])
-        var values = row.values
-        for key in ["message_guid", "text", "thread_originator_guid", "thread_originator_part"] {
-            if values[key + "_stored_text"] == .integer(1) {
-                guard let text = try encoding.exactText(values[key]) else { throw SQLiteReadTransaction.Failure.invalidText }
-                values[key] = .text(text)
-            } else if values[key] != .null {
-                throw AppleError.validation("reply target requires stored text or NULL")
-            }
-        }
-        return SQLiteReader.Row(values: values)
-    }
-
     // SQLite interprets BLOB-to-INTEGER casts using the database encoding. In
     // UTF-16 stores, also check the ASCII integer prefix of malformed join keys.
     // These are index-range reads over BLOB keys only. An ordinary integer
     // membership never contributes an entry. The page's transaction limits apply.
     private func threadBlobJoinIDs(table: String, column: String) throws -> Set<Int64> {
+        let key = table + "." + column
+        if let cached = snapshotBlobIDs?.withLock({ $0[key] }) { return cached }
         let encoding = MessagesNativeTargetLookup.StoredTextEncoding.probe
         let rows = try reader.rows("""
             SELECT \(column) AS key FROM \(table)
@@ -3607,7 +3879,14 @@ extension ChatDB {
             }
             if id > 0 { ids.insert(id) }
         }
+        snapshotBlobIDs?.withLock { [ids] in $0[key] = ids }
         return ids
+    }
+
+    func requireUnambiguousReplyMessageKey(_ id: Int64) throws {
+        guard try !threadBlobJoinIDs(table: "chat_message_join", column: "message_id").contains(id) else {
+            throw AppleError.validation("reply message membership is ambiguous")
+        }
     }
 
     private struct ThreadBlobJoinIDs {
@@ -3632,8 +3911,8 @@ extension ChatDB {
         return owner == chatID ? .exclusive : .elsewhere
     }
 
-    private func replyAttachmentHasUniqueOwner(guid: String, attachmentID: Int64, messageID: Int64, blobIDs: ThreadBlobJoinIDs) throws -> Bool {
-        if blobIDs.ownersByAttachment.contains(attachmentID) { return false }
+    private func replyAttachmentHasUniqueOwner(guid: String, attachmentID: Int64, messageID: Int64, ownersByAttachment: Set<Int64>) throws -> Bool {
+        if ownersByAttachment.contains(attachmentID) { return false }
         guard try threadGUIDRowid(guid, in: .attachment) == attachmentID else { return false }
         let membership = MessagesNativeTargetLookup.membershipPredicate(column: "attachment_id", id: attachmentID)
         let owners = try reader.rows("SELECT message_id, attachment_id FROM message_attachment_join WHERE \(membership) LIMIT 2",
@@ -3662,7 +3941,7 @@ extension ChatDB {
             guard edge.values["message_id"] == .integer(messageID),
                   case .integer(let id)? = edge.values["attachment_id"], id > 0, edge.values["owner"] == .integer(id),
                   let guid = try encoding.exactText(edge.values["guid"]), !guid.isEmpty,
-                  try replyAttachmentHasUniqueOwner(guid: guid, attachmentID: id, messageID: messageID, blobIDs: blobIDs) else {
+                  try replyAttachmentHasUniqueOwner(guid: guid, attachmentID: id, messageID: messageID, ownersByAttachment: blobIDs.ownersByAttachment) else {
                 throw AppleError.validation("reply thread attachment membership is ambiguous")
             }
             return guid
@@ -3691,7 +3970,7 @@ extension ChatDB {
             FROM message m WHERE m.ROWID=CAST(?1 AS INTEGER)
             """, [String(id)])
         guard let raw = rows.first else { throw AppleError.notFound("reply thread message not found") }
-        let row = try Self.decodeReplyText(raw)
+        let row = try Self.decodeReplyText(raw, requireTextOrNull: true)
         let owner = strictReplyOwnership(row.values["is_from_me"])
         guard owner.known else { throw AppleError.validation("reply message authorship is unavailable") }
         guard let guid = row.text("message_guid"), !guid.isEmpty else {

@@ -62,6 +62,8 @@ extension MessagesCommandDependencies {
             accessibilityDiagnostic: accessibilityDiagnostic,
             hasFullDiskAccess: hasFullDiskAccess,
             messagesAutomationStateRoot: messagesAutomationStateRoot,
+            requireReplyFileBuild: {},
+            requireEmptyReplyClipboard: { _ in },
             launchObservedWorker: launchObservedWorker,
             captureReplyCleanState: captureReplyCleanState,
             verifyReplyCleanState: verifyReplyCleanState,
@@ -2299,6 +2301,135 @@ struct MessagesCommandDependencyTests {
         #expect(ids.isSuperset(of: [1, 2, 3]))
     }
 
+    @Test func groupDiscoveryUsesContactsAndPinsTheChosenChat() throws {
+        let fx = try ChatFixture()
+        let book = AddressBook(contacts: ["2125550101": "Alice", "12125550102": "Bob"],
+                               details: ["2125550101": .init(firstName: "Alice", lastName: "", nickname: "Al", fullName: "Alice")])
+        let path = fx.path
+        let deps = MessagesCommandDependencies.fixture(book: book, makeChatDB: { book in
+            try ChatDB(path: path, book: book, copyToTemp: false)
+        })
+        func resolve(_ args: [String]) throws -> [String: Any] {
+            let result = try captureCommand { try ResolveGroup.parse(args).run(dependencies: deps) }
+            try #require(result.exitCode == nil, "Group resolution failed: \(result.stdout)")
+            return try payload(from: result.stdout)
+        }
+        let names = ["--contact", "Al", "--contact", "bob"]
+        #expect(try resolve(names)["status"] as? String == "matched")
+        #expect(try resolve(["--group-name", "Test Group"])["status"] as? String == "matched")
+        #expect(try resolve(["--contact", "Ali", "--contact", "Bob"])["status"] as? String == "contact_unresolved")
+        try fx.exec("INSERT INTO chat_handle_join VALUES (2,2),(2,3)")
+        let ambiguous = try resolve(names)
+        #expect(ambiguous["status"] as? String == "choose_chat")
+        let candidates = try #require(ambiguous["candidates"] as? [[String: Any]])
+        #expect(candidates.compactMap { $0["chat_guid"] as? String } == ["iMessage;+;chat999", "iMessage;+;chatEMPTY"])
+        try fx.insertMessage(rowid: 101, guid: "older", text: "activity", chatRowid: 1, date: 900_000_000_000_000_000)
+        try fx.insertMessage(rowid: 102, guid: "newer", text: "activity", chatRowid: 2, date: 900_000_000_000_000_001)
+        let sorted = try #require(try resolve(names)["candidates"] as? [[String: Any]])
+        #expect(sorted.compactMap { $0["chat_rowid"] as? Int } == [2, 1])
+        try fx.exec("UPDATE chat SET display_name='Test Group' WHERE ROWID=2")
+        #expect(try resolve(["--group-name", "test group"])["status"] as? String == "choose_chat")
+        let saved = ["--chat-guid", "iMessage;+;chat999", "--handle", "+1 (212) 555-0101", "--handle", "+12125550102"]
+        try fx.exec("UPDATE chat SET display_name='Renamed' WHERE ROWID=1")
+        #expect(try resolve(saved)["status"] as? String == "matched")
+        try fx.exec("INSERT INTO chat_handle_join VALUES (1,1)")
+        #expect(try resolve(saved)["status"] as? String == "no_match")
+        try fx.exec("DELETE FROM chat_handle_join WHERE chat_id=1 AND handle_id=1")
+        try fx.exec("UPDATE chat SET guid=NULL WHERE ROWID=2")
+        let missing = try resolve(names)
+        #expect(missing["status"] as? String == "missing_guid")
+        #expect((missing["candidates"] as? [[String: Any]])?.count == 2)
+        try fx.exec("INSERT INTO chat(ROWID,guid,chat_identifier,service_name,display_name) VALUES (103,'iMessage;+;chat999','chat103','iMessage','Third')")
+        try fx.exec("INSERT INTO chat_handle_join VALUES (103,2),(103,3)")
+        for latest in [2, 103] {
+            try fx.insertMessage(rowid: Int64(200 + latest), guid: "latest-\(latest)", text: "activity", chatRowid: Int64(latest), date: 930_000_000_000_000_000 + Int64(latest))
+            let result = try captureCommand { try ResolveGroup.parse(names).run(dependencies: deps) }
+            #expect(result.exitCode != nil)
+        }
+        try fx.exec("UPDATE chat SET guid='iMessage;+;chat999' WHERE ROWID=2")
+        for args in [names, saved] {
+            let result = try captureCommand { try ResolveGroup.parse(args).run(dependencies: deps) }
+            #expect(result.exitCode != nil)
+        }
+    }
+
+    @Test func groupRecencyUsesOnlyIntegerMembershipOnUntypedJoinTables() throws {
+        let fx = try ChatFixture()
+        try fx.exec("INSERT INTO chat_handle_join VALUES (2,2),(2,3)")
+        try fx.exec("ALTER TABLE chat_message_join RENAME TO saved_membership")
+        try fx.exec("CREATE TABLE chat_message_join(chat_id, message_id)")
+        try fx.exec("UPDATE message SET date = ROWID * 100")
+        try fx.exec("INSERT INTO chat_message_join VALUES (1,1),(2,2),('1',5),(1,'4')")
+        let db = try ChatDB(path: fx.path, book: AddressBook(contacts: [:]), copyToTemp: false)
+        let groups = try db.groupCandidates(guid: nil, name: nil, handles: ["+12125550101", "+12125550102"])
+        #expect(groups.map(\.chat_rowid) == [2, 1])
+        #expect(groups.map(\.last_activity) == [200, 100].map { MessageTime.date(fromRaw: $0) })
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func groupNameSelectionRequiresWellFormedStoredText(encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.exec("ALTER TABLE chat RENAME COLUMN display_name TO original_name")
+        try fx.exec("ALTER TABLE chat ADD COLUMN display_name")
+        try fx.exec("UPDATE chat SET display_name=123 WHERE ROWID=1")
+        func freshDB() throws -> ChatDB { try ChatDB(path: fx.path, book: AddressBook(contacts: [:]), copyToTemp: false) }
+        #expect(try freshDB().groupCandidates(guid: nil, name: "123", handles: []).isEmpty)
+        let broken = encoding == .littleEndian ? "00D8" : "D800"
+        try fx.exec("UPDATE chat SET display_name=CAST(X'\(broken)' AS TEXT) WHERE ROWID=1")
+        #expect(try freshDB().groupCandidates(guid: nil, name: "�", handles: []).isEmpty)
+        let unnamed = try freshDB().groupCandidates(guid: "iMessage;+;chat999", name: nil, handles: [])
+        #expect(unnamed.count == 1 && unnamed.first?.display_name == nil)
+        try fx.exec("UPDATE chat SET display_name='Grøup' WHERE ROWID=1")
+        #expect(try freshDB().groupCandidates(guid: nil, name: "GRØUP", handles: []).map(\.chat_rowid) == [1])
+    }
+
+    @Test func groupDiscoveryAndThreadReadsNeutralizeTerminalControlsOnlyInText() throws {
+        let fx = try ChatFixture()
+        let label = "fixture\u{1B}[31m"
+        let multiline = label + "\niMessage;+;fabricated\nReply imposter\r\nContinue with --after-rowid 999"
+        try fx.exec("UPDATE chat SET display_name='\(multiline)' WHERE ROWID=1")
+        try fx.exec("INSERT INTO chat_handle_join VALUES (2,2),(2,3)")
+        try fx.insertReplyTarget(rowid: 70, guid: "test-root", chatRowid: 1)
+        try fx.insertReplyResult(rowid: 80, guid: "test-reply", text: multiline, chatRowid: 1, parentGUID: "test-root")
+        let deps = replyDependencies(fx) { _ in Issue.record("read launched a worker"); return .timedOut }
+        for group in [false, true] {
+            let args = group ? ["--handle", "+12125550101", "--handle", "+12125550102"]
+                             : ["--chat-guid", "iMessage;+;chat999", "--root-guid", "test-root", "--part-index", "2"]
+            func run(_ opts: [String]) throws -> String {
+                try captureStdout {
+                    if group { try ResolveGroup.parse(opts).run(dependencies: deps) }
+                    else { try ReplyRead.parse(opts).run(dependencies: deps) }
+                }
+            }
+            let text = try run(args + ["--text"])
+            #expect(text.contains("fixture^[[31m") && !text.contains("\u{1B}"))
+            #expect(text.contains("\n    Reply imposter\n    Continue with --after-rowid 999"))
+            #expect(!text.contains("\nReply imposter") && !text.contains("\nContinue with --after-rowid 999"))
+            let data = try payload(from: run(args))
+            #expect(text.contains("\n    iMessage;+;fabricated") && !text.contains("\niMessage;+;fabricated"))
+            if group {
+                #expect(data["status"] as? String == "choose_chat")
+                let candidates = text.split(separator: "\n").filter { $0.hasPrefix("iMessage;+;") }
+                #expect(candidates.count == 2)
+            }
+            let rows = try #require(data[group ? "candidates" : "replies"] as? [[String: Any]])
+            #expect(rows.first?[group ? "display_name" : "body"] as? String == multiline)
+        }
+    }
+
+    @Test func groupDiscoveryRequiresExplicitChoiceForSeveralContactAddresses() throws {
+        let book = AddressBook(contacts: ["12125550101": "Alice", "alice@example.com": "Alice"])
+        let deps = MessagesCommandDependencies.fixture(book: book, makeChatDB: { _ in
+            throw AppleError.validation("ambiguous contact should return before opening Messages")
+        })
+        let result = try payload(from: captureStdout {
+            try ResolveGroup.parse(["--contact", "Alice"]).run(dependencies: deps)
+        })
+        #expect(result["status"] as? String == "choose_address")
+        let choices = try #require(result["contacts"] as? [[String: Any]])
+        #expect(choices.first?["handles"] as? [String] == ["12125550101", "alice@example.com"])
+    }
+
     @Test func historyCommandSelectsByRowidAndGuid() throws {
         let deps = fixtureDependencies(chat)
         let byRowid = try payload(from: captureStdout {
@@ -3049,6 +3180,45 @@ struct MessagesCommandDependencyTests {
         #expect(result.exitCode == AppleExit.usage)
     }
 
+    private var groupSendArguments: [String] {
+        ["--chat-guid", "iMessage;+;chat999", "--message-guid", "reply-root", "--part-index", "2",
+         "--execute", "--witness-reply-guid", "reply-selected",
+         "--expected-handle", "+12125550101", "--expected-handle", "+12125550102"]
+    }
+
+    private func witnessedGroupFixture() throws -> ChatFixture {
+        let fx = try ChatFixture()
+        try fx.insertNestedReplyTarget()
+        try fx.exec("UPDATE chat_message_join SET chat_id=1 WHERE message_id IN (70,71)")
+        try fx.exec("UPDATE message SET text='distinct existing group reply' WHERE ROWID=71")
+        return fx
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func witnessedGroupRefusesAnAttachmentBearingRootBeforeHandoff(preview: Bool, fileAttribute: Bool) throws {
+        let fx = try witnessedGroupFixture()
+        let text = "apple-cli-test target"
+        let range = NSRange(location: 0, length: text.utf16.count)
+        let body = commandNativeArchive(text, [(commandNativePartKey, NSNumber(value: 2), range),
+                                              (commandNativeFileKey, "root-file", range)])
+        if fileAttribute { try replaceReplyAttributedBody(path: fx.path, rowid: 70, body: body) }
+        try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(900,'root-file'); INSERT INTO message_attachment_join VALUES(70,900)")
+        let args = ["--chat-guid", "iMessage;+;chat999", "--message-guid", "reply-root", "--part-index", "2",
+                    "--witness-reply-guid", "reply-selected", "--expected-handle", "+12125550101",
+                    "--expected-handle", "+12125550102", "--body", "fresh content",
+                    preview ? "--dry-run" : "--execute"]
+        let deps = replyDependencies(fx) { _ in Issue.record("Unsupported group root launched worker"); return .timedOut }
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(result.exitCode == AppleExit.usage)
+        #expect(result.stdout.contains("text root part without an attachment"))
+        if preview {
+            let addressOnly = Array(args.prefix(6)) + ["--body", "fresh content", "--dry-run"]
+            let resolved = try captureCommand { try ReplySend.parse(addressOnly).run(dependencies: deps) }
+            #expect(resolved.exitCode == nil)
+            #expect(resolved.stdout.contains("without establishing send eligibility"))
+        }
+    }
+
     @Test(arguments: [false, true], [false, true])
     func groupReplyPreviewResolvesExactTarget(nested: Bool, file: Bool) throws {
         let fx = try ChatFixture()
@@ -3080,19 +3250,325 @@ struct MessagesCommandDependencyTests {
         #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
     }
 
-    @Test(arguments: [["--dry-run", "--test-mode"], ["--execute", "--experimental-ui-handoff"],
-                      ["--execute", "--experimental-ui-handoff", "--test-mode"]])
-    func groupReplyPreviewCannotLaunchGroupSend(_ posture: [String]) throws {
+    @Test func groupReplyBindingIgnoresJoinOrderAndDetectsRosterDrift() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target", chatRowid: 1)
+        func current() throws -> ChatDB.ExactReplyTarget {
+            var db = try ChatDB(path: fx.path, book: AddressBook(), copyToTemp: false)
+            return try db.exactReplyTarget(chat: .rowid(1), message: .rowid(70), partIndex: 2, allowingGroupTarget: true)
+        }
+        let original = try current()
+        try fx.exec("DELETE FROM chat_handle_join WHERE chat_id=1")
+        try fx.exec("INSERT INTO chat_handle_join VALUES (1,3),(1,2)")
+        #expect(try current().matchesConversation(original))
+        try fx.exec("UPDATE chat_handle_join SET handle_id=1 WHERE chat_id=1 AND handle_id=2")
+        #expect(try !current().matchesConversation(original))
+    }
+
+    @Test(arguments: [["--dry-run", "--test-mode"], ["--execute"],
+                      ["--execute", "--test-mode"]], [false, true])
+    func groupReplyWithoutWitnessDoesNotLaunchWorker(_ posture: [String], file: Bool) throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target", chatRowid: 1)
         let launched = LockedBox(false)
         let deps = replyDependencies(fx, allowedRecipients: ["+12125550101", "+12125550102"]) { _ in
             launched.withLock { $0 = true }; return .timedOut
         }
-        let args = ["--chat-rowid", "1", "--message-rowid", "70", "--part-index", "2", "--body", "apple-cli-test reply"] + posture
+        let attachment = try scratch.directory().appendingPathComponent("apple-cli-test-group.txt")
+        if file { try Data("apple-cli-test file".utf8).write(to: attachment) }
+        let content = file ? ["--file", attachment.path] : ["--body", "apple-cli-test reply"]
+        let args = ["--chat-rowid", "1", "--message-rowid", "70", "--part-index", "2"] + content + posture
         let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(result.exitCode != nil)
         #expect(!launched.value)
+        #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
+    }
+
+    @Test(arguments: [false, true], ["row", "body", "author"])
+    func groupReplyRefusesChangedWitnessBeforeHandoff(file: Bool, change: String) throws {
+        let fx = try witnessedGroupFixture()
+        let path = fx.path
+        let attempted = LockedBox(false)
+        let deps = replyDependencies(fx, launchObservedWorker: { action in
+            attempted.withLock { $0 = true }
+            let mutation = switch change {
+            case "row": "UPDATE message SET ROWID=72 WHERE ROWID=71; UPDATE chat_message_join SET message_id=72 WHERE message_id=71"
+            case "author": "UPDATE message SET is_from_me=0 WHERE ROWID=71"
+            default: "UPDATE message SET text='replacement group reply' WHERE ROWID=71"
+            }
+            try execReplySQL(path: path, mutation)
+            #expect(throws: Error.self) { _ = try action.resolve() }
+            return .verificationFailed
+        })
+        let attachment = try scratch.directory().appendingPathComponent("apple-cli-test-group.txt")
+        if file { try Data("synthetic file".utf8).write(to: attachment) }
+        let args = groupSendArguments
+        let content = file ? ["--file", attachment.path] : ["--body", "test reply"]
+        let result = try captureCommand { try ReplySend.parse(args + content).run(dependencies: deps) }
+        #expect(attempted.value)
+        #expect(result.exitCode == AppleExit.upstream)
+    }
+
+    @Test(arguments: [false, true].flatMap { file in
+        (["expected", "timeout", "cancelled", "verification", "bad-draft", "preflight", "protocol", "wrong-service-ack", "wrong-service-lost"] + (file ? ["clipboard", "sent"] : ["old-date", "future-date"])).map { (file, $0) }
+    })
+    func groupCommandVerifiesReplyAndDurableFileDisposition(file: Bool, resultKind: String) throws {
+        let wrongService = resultKind.hasPrefix("wrong-service-")
+        let uncertain = !["expected", "sent", "old-date", "future-date"].contains(resultKind)
+        let fx = try witnessedGroupFixture()
+        let path = fx.path, base = fx.base, home = fx.homePath
+        let fileURL = try scratch.directory().appendingPathComponent("apple-cli-test-reply.txt")
+        let bytes = Data("fixture attachment".utf8)
+        try bytes.write(to: fileURL)
+        let stagedFile = LockedBox<String?>(nil)
+        let handoffs = LockedBox(0)
+        let deps = replyDependencies(fx, launchObservedWorker: { action in
+            try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                let resolved = try action.resolve()
+                let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+                #expect(try action.preflight(resolved, context) == .requiresMutation)
+                let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: #require(resolved.command.payload))
+                #expect(request.threadWitness?.childGUID == "reply-selected")
+                let operation = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: operation)
+                handoffs.withLock { $0 += 1 }
+                if file {
+                    let draft = try #require(request.attachmentDraft)
+                    stagedFile.withLock { $0 = draft.copyPath }
+                    switch resultKind {
+                    case "preflight": return .childRefusedOrFailed("target-drift-preflight")
+                    case "protocol": return .protocolViolation("target-drift-preflight")
+                    case "timeout": return .timedOut
+                    case "cancelled": return .cancelled
+                    case "verification": return .verificationFailed
+                    case "clipboard": return .childRefusedOrFailed("reply-attachment-clipboard-drift")
+                    case "bad-draft": return .childRefusedOrFailed(try Self.serializedPreReturnRefusal("reply-attachment-draft-unverified"))
+                    default: break
+                    }
+                    let unexpectedACK = WorkerResponse(schemaVersion: 1, operationID: operation, nonce: UUID(), category: .ack,
+                                                       detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
+                    #expect(try action.verify(resolved, unexpectedACK, context) == nil)
+                    if resultKind == "sent" || wrongService {
+                        let filename = "Library/Messages/Attachments/zz/group-file.bin"
+                        let saved = URL(fileURLWithPath: home).appendingPathComponent(filename)
+                        try FileManager.default.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try bytes.write(to: saved)
+                        try insertAttachmentReplyResultRow(path: path, rowid: 1000, guid: "group-sent", attachmentRowid: 900,
+                            attachmentGUID: "group-file", filename: "~/" + filename, totalBytes: bytes.count, base: base,
+                            chatRowid: 1, parentGUID: "reply-root")
+                    } else {
+                        return .childRefusedOrFailed(try Self.serializedPreReturnRefusal("reply-attachment-draft-unverified"))
+                    }
+                } else {
+                    switch resultKind {
+                    case "preflight": return .childRefusedOrFailed("target-drift-preflight")
+                    case "protocol": return .protocolViolation("target-drift-preflight")
+                    case "timeout": return .timedOut
+                    case "cancelled": return .cancelled
+                    case "verification": return .verificationFailed
+                    case "bad-draft": return .childRefusedOrFailed(try Self.serializedPreReturnRefusal("reply-composer-text-mismatch"))
+                    default: break
+                    }
+                    try insertReplyResultRow(path: path, rowid: 1000, guid: "group-sent", text: "fresh content",
+                                             base: base, chatRowid: 1, parentGUID: "reply-root")
+                }
+                if resultKind == "old-date" || resultKind == "future-date" {
+                    let date: Int64 = resultKind == "old-date" ? 1 : Int64.max
+                    try execReplySQL(path: path, "UPDATE message SET date=\(date) WHERE ROWID=1000")
+                }
+                let ack = WorkerResponse(schemaVersion: 1, operationID: operation, nonce: UUID(), category: .ack,
+                                         detail: resultKind == "old-date" ? MessagesReplySendACKDetail.retainedEmptyCancelledVerified
+                                                                          : MessagesReplySendACKDetail.alreadyRestoredVerified)
+                if wrongService {
+                    try execReplySQL(path: path, "UPDATE message SET service='SMS' WHERE ROWID=1000")
+                    if resultKind == "wrong-service-lost" { return .timedOut }
+                    #expect(try action.verify(resolved, ack, context) == nil)
+                    return .verificationFailed
+                }
+                let verification = try #require(try action.verify(resolved, ack, context))
+                if let copy = stagedFile.value { #expect(FileManager.default.fileExists(atPath: copy)) }
+                try lease.recordObservedState(operationID: operation)
+                #expect(try lease.loadSnapshot().receipts.last?.operationID == operation)
+                return .observedState(operationID: operation, verification: verification)
+            }
+        })
+        let args = groupSendArguments
+        let result = try captureCommand {
+            try ReplySend.parse(args + (file ? ["--file", fileURL.path] : ["--body", "fresh content"])).run(dependencies: deps)
+        }
+        #expect(handoffs.value == 1)
+        let state = try Self.replyState(home)
+        let pending = uncertain || (file && resultKind == "expected")
+        #expect((state.pending != nil) == (pending))
+        #expect(state.receipts.map(\.disposition) == (pending ? [] : [.observedState]))
+        if file { #expect(FileManager.default.fileExists(atPath: try #require(stagedFile.value)) == (pending)) }
+        if file && pending {
+            let copy = try #require(stagedFile.value)
+            let diagnostic = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+            #expect(diagnostic.contains(URL(fileURLWithPath: copy).deletingLastPathComponent().path))
+            if resultKind == "expected" {
+                let pending = try #require(state.pending)
+                let flags = ["--op-id", pending.operationID.uuidString]
+                for (suffix, permitted) in [(["--execute"], false), (["--dry-run", "--acknowledge-possible-late-effects"], true),
+                                            (["--execute", "--acknowledge-possible-late-effects"], true)] {
+                    let recovery = try TestEnvironment.withoutWriteModeOverrides {
+                        try captureCommand { try MessagesAutomationRecover.parse(flags + suffix).run(dependencies: deps) }
+                    }
+                    #expect((recovery.exitCode == nil) == permitted)
+                    let snapshot = try readReactionJournalSnapshot(root: home + "/messages-automation")
+                    #expect((snapshot.pending == nil) == (permitted && suffix.contains("--execute")))
+                    #expect(try Data(contentsOf: URL(fileURLWithPath: copy)) == bytes)
+                }
+            }
+        }
+        if pending {
+            #expect(result.exitCode == AppleExit.upstream)
+            if resultKind == "preflight" {
+                let db = try SQLiteReader(path: fx.path)
+                #expect(try db.rows("SELECT ROWID FROM message WHERE guid='group-sent'", []).isEmpty)
+                let journal = try readReactionJournalSnapshot(root: home + "/messages-automation")
+                #expect(journal.pending != nil && journal.receipts.isEmpty)
+                #expect(!result.stdout.contains("No request reached the reply worker"))
+                #expect(result.stdout.contains("The send may have occurred"))
+                if file {
+                    let staged = try #require(stagedFile.value)
+                    let directory = URL(fileURLWithPath: staged).deletingLastPathComponent().path
+                    let detail = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+                    #expect(detail.hasSuffix("Private staging directory for this request: " + directory))
+                    #expect(try Data(contentsOf: URL(fileURLWithPath: staged)) == bytes)
+                }
+            } else if wrongService {
+                #expect(!result.stdout.contains("showed one matching outgoing reply"))
+                #expect(result.stdout.contains("Do not resend"))
+                #expect(state.receipts.isEmpty && state.pending != nil)
+            } else if file {
+                let expected = resultKind == "bad-draft" ? "The worker received the request but did not attempt to send the reply" : (uncertain ? "The send may have occurred" : "The worker received the request but did not attempt to send the reply")
+                #expect(result.stdout.contains(expected))
+                #expect(result.stdout.contains("send may have occurred") == (uncertain && resultKind != "bad-draft"))
+                if resultKind == "clipboard" {
+                    #expect(result.stdout.contains("reply-attachment-clipboard-drift") && result.stdout.contains("Do not resend"))
+                    #expect(!result.stdout.contains("The worker received the request but did not attempt to send the reply"))
+                }
+                #expect(!result.stdout.contains("press Send yourself"))
+            } else {
+                let expected = ["timeout": "timed out", "cancelled": "was cancelled",
+                                "verification": "could not verify completion", "bad-draft": "reply-composer-text-mismatch",
+                                "protocol": "target-drift-preflight"]
+                #expect(result.stdout.contains(try #require(expected[resultKind])))
+                #expect(result.stdout.contains("The send may have occurred. Do not resend.") == (resultKind != "bad-draft"))
+                #expect(result.stdout.contains("imessage-cli undo-send OUTGOING_MESSAGE_GUID") == (resultKind != "bad-draft"))
+                #expect(result.stdout.contains("The worker received the request but did not attempt to send the reply") == (resultKind == "bad-draft"))
+            }
+        } else {
+            let output = try payload(from: result.stdout)
+            #expect(result.exitCode == nil)
+            #expect(output["sent_message_guid"] as? String == "group-sent")
+            #expect(output["parent_message_guid"] as? String == "reply-root")
+            #expect(output["parent_native_part"] as? Int == 2)
+
+        }
+    }
+
+    @Test(arguments: ["error", "is_sent", "cache_has_attachments", "guid", "filename", "total_bytes"])
+    func groupFileRequiresReceiptSchemaBeforeStaging(_ missing: String) throws {
+        let fx = try witnessedGroupFixture()
+        let table = ["guid", "filename", "total_bytes"].contains(missing) ? "attachment" : "message"
+        try fx.exec("ALTER TABLE \(table) DROP COLUMN \(missing)")
+        let file = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        try Data("fixture".utf8).write(to: file)
+        let args = groupSendArguments + ["--file", file.path]
+        let deps = replyDependencies(fx) { _ in
+            Issue.record("Cannot stage against an unqualified send schema")
+            return .verificationFailed
+        }
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains(missing))
+    }
+
+    @Test func witnessedDirectReplyChecksRecipientAndSavedThread() throws {
+        let fx = try ChatFixture()
+        try fx.insertNestedReplyTarget()
+        let child = "distinct previously saved child"
+        try fx.exec("UPDATE message SET text='distinct previously saved child', attributedBody=NULL WHERE ROWID=71")
+        let root = "apple-cli-test target"
+        let witness = try ReplyThreadWitness(childRowID: 71, childGUID: "reply-selected", childIsFromMe: true,
+            childDigest: AppleAutomationJournal.targetDigest(forOpaqueIdentifier: child).value, directChat: true)
+        let request = try MessagesReplySendRequest(chatGUID: "iMessage;-;+12125550100", messageGUID: "reply-root",
+            nativePartIndex: 2, nativePartGUID: "p:2/reply-root", expectedChatRowID: 3, expectedMessageRowID: 70, highwater: 71,
+            expectedParticipantHandles: ["+12125550100"], expectedIsFromMe: false,
+            expectedBodySHA256: AppleAutomationJournal.targetDigest(forOpaqueIdentifier: root).value,
+            expectedBodyUTF8Length: root.utf8.count, requiredBodyPrefix: "apple-cli-test",
+            text: "apple-cli-test reply", sandboxPrefix: "apple-cli-test", threadWitness: witness)
+        let decoded = try JSONDecoder().decode(MessagesReplySendRequest.self, from: request.workerPayloadData())
+        #expect(decoded == request)
+        let worker = MessagesReplyWorkerTarget(databasePath: fx.path)
+        // Row 3 in the shared history fixture intentionally contains an incomplete archive.
+        #expect(throws: MessagesReplyComposerAXError.unknownArchive) {
+            try worker.validate(decoded, deadline: .millisecondsFromNow(5000))
+        }
+        try fx.exec("UPDATE message SET text='unrelated stored text', attributedBody=NULL WHERE ROWID=3")
+        try worker.validate(decoded, deadline: .millisecondsFromNow(5000))
+        try fx.exec("UPDATE message SET service='SMS' WHERE ROWID=70")
+        #expect(throws: (any Error).self) { try worker.validate(decoded, deadline: .millisecondsFromNow(5000)) }
+        try fx.exec("UPDATE message SET service='iMessage' WHERE ROWID=70")
+        let args = ["--chat-guid", request.chatGUID, "--message-guid", request.messageGUID, "--part-index", "2",
+                    "--dry-run", "--body", "apple-cli-test reply", "--witness-reply-guid", witness.childGUID,
+                    "--expected-handle"]
+        let deps = replyDependencies(fx)
+        let good = try captureCommand { try ReplySend.parse(args + ["+12125550100"]).run(dependencies: deps) }
+        #expect(good.exitCode == nil)
+        let wrong = try captureCommand { try ReplySend.parse(args + ["+12125550199"]).run(dependencies: deps) }
+        #expect(wrong.exitCode != nil)
+        try fx.exec("UPDATE message SET thread_originator_part='3:0' WHERE ROWID=71")
+        #expect(throws: MessagesReplyComposerAXError.targetDrift) {
+            try worker.validate(decoded, deadline: .millisecondsFromNow(5000))
+        }
+    }
+
+    @Test func groupReplyBindsTheWitnessAndEveryParticipant() throws {
+        let fx = try witnessedGroupFixture()
+        let deps = replyDependencies(fx)
+        let args = ["--chat-guid", "iMessage;+;chat999", "--message-guid", "reply-root", "--part-index", "2",
+                    "--dry-run", "--body", "test reply", "--witness-reply-guid", "reply-selected"]
+        let roster = ["--expected-handle", "+12125550101", "--expected-handle", "+12125550102"]
+        let accepted = try captureCommand { try ReplySend.parse(args + roster).run(dependencies: deps) }
+        #expect(accepted.exitCode == nil, "Expected a verified preview: \(accepted.stdout)")
+        for invalid in [args, args + Array(roster.prefix(2)),
+                        Array(args.dropLast()) + ["missing-reply"] + roster,
+                        args + ["--expected-handle", "+12125550101", "--expected-handle", "+12125550101"]] {
+            let result = try captureCommand { try ReplySend.parse(invalid).run(dependencies: deps) }
+            #expect(result.exitCode != nil)
+        }
+        try fx.exec("UPDATE message SET text=(SELECT text FROM message WHERE ROWID=70)||' quoted' WHERE ROWID=71")
+        let overlapping = try captureCommand { try ReplySend.parse(args + roster).run(dependencies: deps) }
+        #expect(overlapping.exitCode != nil)
+        #expect(overlapping.stdout.contains("Neither may contain the other"))
+        let root = "apple-cli-test target"
+        let partial = commandNativeArchive(root, [(commandNativePartKey, NSNumber(value: 2), commandReactionRange(root, "target"))])
+        let bytes = partial.map { String(format: "%02x", $0) }.joined()
+        try fx.exec("UPDATE message SET text='distinct existing group reply' WHERE ROWID=71; UPDATE message SET attributedBody=X'\(bytes)' WHERE ROWID=70")
+        let partialRoot = try captureCommand { try ReplySend.parse(args + roster).run(dependencies: deps) }
+        #expect(partialRoot.exitCode != nil)
+        #expect(partialRoot.stdout.contains("single-part thread root"))
+    }
+
+    @Test func directSMSReplyHasAddressOnlyPreviewAndRefusesExecution() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target", chatRowid: 3)
+        try fx.exec("UPDATE message SET service='SMS' WHERE ROWID=70")
+        let deps = replyDependencies(fx, launchObservedWorker: { _ in
+            Issue.record("An SMS target must never reach the reply worker")
+            return .verificationFailed
+        })
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--body", "apple-cli-test reply"]
+        let preview = try captureCommand { try ReplySend.parse(args + ["--dry-run"]).run(dependencies: deps) }
+        #expect(preview.exitCode == nil)
+        let plain = try captureCommand { try ReplySend.parse(args + ["--dry-run", "--text"]).run(dependencies: deps) }
+        #expect(plain.exitCode == nil && plain.stdout.contains("Send eligibility remains unverified"))
+        let live = try captureCommand { try ReplySend.parse(args + ["--execute"]).run(dependencies: deps) }
+        #expect(live.exitCode == AppleExit.usage)
+        #expect(live.stdout.contains("a direct reply requires an exact iMessage conversation and message"))
         #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
     }
 
@@ -3165,6 +3641,23 @@ struct MessagesCommandDependencyTests {
         #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
     }
 
+    private static let nestedPart = ["--chat-rowid", "3", "--message-rowid", "71", "--part-index", "2"]
+    private static let rootPart = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2"]
+
+    private static func replyState(_ home: String) throws -> AppleAutomationJournal.Snapshot {
+        try AppleAutomationJournal.withLockedJournal(root: home + "/messages-automation",
+            deadline: WorkerDeadline.millisecondsFromNow(5000).journalDeadline) { try $0.loadSnapshot() }
+    }
+
+    @Test func shortReplyIdentifiesUnsupportedPart() throws {
+        do {
+            _ = try requireReplyPart(nil, .init(location: 0, length: 1))
+            Issue.record("Expected validation error")
+        } catch let error as AppleError {
+            #expect(error.message.contains("selected reply part has no extractable text"))
+        }
+    }
+
     @Test func replySendDryRunResolvesExactTargetWithoutWorkerOrJournal() throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
@@ -3190,8 +3683,8 @@ struct MessagesCommandDependencyTests {
         #expect(launched.value == false)
     }
 
-    @Test(arguments: [false, true])
-    func replyPreflightRetainsImplicitOrExplicitSelection(_ explicit: Bool) throws {
+    @Test(arguments: [false, true], [false, true])
+    func replyPreflightRequiresAndRechecksExplicitSelection(_ explicit: Bool, _ changed: Bool) throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
         let path = fx.path, text = "apple-cli-test target"
@@ -3203,20 +3696,25 @@ struct MessagesCommandDependencyTests {
         let checked = LockedBox(false)
         let deps = replyDependencies(fx, launchObservedWorker: { action in
             let resolved = try action.resolve()
-            try replaceReplyAttributedBody(path: path, rowid: 70, body: split)
+            if changed { try replaceReplyAttributedBody(path: path, rowid: 70, body: split) }
             let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
-            if explicit {
+            if !changed {
                 #expect(try action.preflight(resolved, context) == .requiresMutation)
             } else {
-                #expect(throws: AppleError.self) { try action.preflight(resolved, context) }
+                #expect { try action.preflight(resolved, context) } throws: { error in
+                    String(describing: error) == "target-drift"
+                }
             }
             checked.withLock { $0 = true }
             return .verificationFailed
         }, captureReplyCleanState: { _, _ in MessagesReplyCleanStateToken("synthetic") })
         let args = ["--chat-rowid", "3", "--message-rowid", "70", "--body", "apple-cli-test reply",
-                    "--experimental-ui-handoff", "--test-mode", "--execute"] + (explicit ? ["--part-index", "2"] : [])
-        _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
-        #expect(checked.value)
+                    "--test-mode", "--execute"] + (explicit ? ["--part-index", "2"] : [])
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(checked.value == explicit)
+        if !explicit {
+            #expect(result.exitCode == AppleExit.usage && result.stdout.contains("explicit --part-index"))
+        }
     }
 
     @Test(arguments: [false, true])
@@ -3237,15 +3735,15 @@ struct MessagesCommandDependencyTests {
             return .verificationFailed
         })
         let args = ["--chat-guid", "iMessage;-;+12125550100", "--message-guid", "reply-target", "--part-index", "2",
-                    "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode", "--execute"]
+                    "--body", "apple-cli-test reply", "--test-mode", "--execute"]
         _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(checked.value)
     }
 
-    @Test(arguments: ["valid", "participant", "shared-membership", "duplicate-guid", "ownership", "body",
-                      "implicit-ambiguous", "missing-selector", "nested-valid", "nested-root", "nested-link",
+    @Test(arguments: [false, true], ["empty-root-guid", "empty-root-part", "valid", "participant", "shared-membership", "duplicate-guid", "ownership", "body",
+                      "implicit-ambiguous", "missing-selector", "nested-valid", "nested-root", "nested-root-content", "nested-body", "nested-link", "direct-chat-service", "direct-service", "nested-root-service", "nested-child-service",
                       "fractional-member", "text-member", "blob-member", "fractional-chat", "text-chat", "blob-chat"])
-    func replyWorkerRevalidatesParentPayload(_ variant: String) throws {
+    func replyWorkerRevalidatesParentPayload(file: Bool, _ variant: String) throws {
         let fx = try ChatFixture()
         let nested = variant.hasPrefix("nested-")
         if nested { try fx.insertNestedReplyTarget() }
@@ -3265,6 +3763,8 @@ struct MessagesCommandDependencyTests {
             let target = MessagesReplyWorkerTarget(databasePath: path)
             let drift: String?
             switch variant {
+            case "empty-root-guid": drift = "UPDATE message SET thread_originator_guid='' WHERE ROWID=70"
+            case "empty-root-part": drift = "UPDATE message SET thread_originator_part='' WHERE ROWID=70"
             case "participant": drift = "UPDATE handle SET id='changed' WHERE ROWID=1"
             case "fractional-member": drift = "INSERT INTO chat_message_join VALUES (3,70.5)"
             case "text-member": drift = "INSERT INTO chat_message_join VALUES (3,'70bad')"
@@ -3272,13 +3772,17 @@ struct MessagesCommandDependencyTests {
             case "fractional-chat": drift = "INSERT INTO chat_handle_join VALUES (3.5,1)"
             case "text-chat": drift = "INSERT INTO chat_handle_join VALUES ('3bad',1)"
             case "blob-chat": drift = "INSERT INTO chat_handle_join VALUES (X'33',1)"
+            case "direct-chat-service": drift = "UPDATE chat SET service_name='SMS' WHERE ROWID=3"
+            case "direct-service", "nested-root-service": drift = "UPDATE message SET service='SMS' WHERE ROWID=70"
+            case "nested-child-service": drift = "UPDATE message SET service='SMS' WHERE ROWID=71"
             case "shared-membership": drift = "INSERT INTO chat_message_join VALUES (4,70)"
             case "duplicate-guid": drift = "INSERT INTO message(ROWID,guid) VALUES (72,'reply-target')"
             case "ownership", "nested-root": drift = "UPDATE message SET is_from_me=1 WHERE ROWID=70"
-            case "body": drift = "UPDATE message SET text='changed' WHERE ROWID=70"
+            case "body", "nested-body": drift = "UPDATE message SET text='changed' WHERE ROWID=70"
             case "nested-link": drift = "UPDATE message SET thread_originator_part='2:1' WHERE ROWID=71"
             default: drift = nil
             }
+            if variant == "nested-root-content" { try editNestedReplyFixtureRoot(path: path) }
             if let drift { try execReplySQL(path: path, drift) }
             if variant == "valid" || variant == "nested-valid" {
                 try target.validate(request, deadline: action.deadline)
@@ -3290,10 +3794,198 @@ struct MessagesCommandDependencyTests {
             checked.withLock { $0 = true }
             return .verificationFailed
         })
+        let input = try scratch.directory().appendingPathComponent("apple-cli-test-worker.txt")
+        if file { try Data("apple-cli-test worker".utf8).write(to: input) }
         let args = ["--chat-rowid", "3", "--message-rowid", nested ? "71" : "70", "--part-index", "2",
-                    "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode", "--execute"]
+                    "--test-mode", "--execute"] + (file ? ["--file", input.path] : ["--body", "apple-cli-test reply"])
         _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(checked.value)
+    }
+
+    @Test(arguments: ["chat", "message", "root"])
+    func replyWorkerRefusesByteIdenticalBlobGUIDOwner(_ which: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertNestedReplyTarget()
+        let path = fx.path
+        let checked = LockedBox(false)
+        let deps = replyDependencies(fx, launchObservedWorker: { action in
+            let resolved = try action.resolve()
+            let payload = try #require(resolved.command.payload)
+            let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: payload)
+            let target = MessagesReplyWorkerTarget(databasePath: path)
+            if which == "chat" {
+                var wire = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+                wire["chat_guid"] = request.chatGUID + "\0suffix"
+                let data = try JSONSerialization.data(withJSONObject: wire)
+                #expect(throws: MessagesReplyComposerAXError.invalidPayload) {
+                    try JSONDecoder().decode(MessagesReplySendRequest.self, from: data)
+                }
+                try target.validate(request, deadline: action.deadline)
+                try execReplySQL(path: path, "UPDATE chat SET guid = guid || char(0) || 'suffix' WHERE ROWID=3")
+                #expect(throws: MessagesReplyComposerAXError.targetDrift) {
+                    try target.validate(request, deadline: action.deadline)
+                }
+                try execReplySQL(path: path, "UPDATE chat SET guid = substr(guid, 1, instr(guid, char(0)) - 1) WHERE ROWID=3")
+            }
+            if which == "message" {
+                let guid = request.messageGUID + "\0suffix"
+                var wire = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+                wire["message_guid"] = guid
+                wire["native_part_guid"] = "p:\(request.nativePartIndex)/" + guid
+                let data = try JSONSerialization.data(withJSONObject: wire)
+                #expect(throws: MessagesReactionAXError.invalidPayload) {
+                    try JSONDecoder().decode(MessagesReplySendRequest.self, from: data)
+                }
+            }
+            let table = which == "chat" ? "chat" : "message"
+            let owner = which == "chat" ? 3 : (which == "message" ? 71 : 70)
+            try execReplySQL(path: path, """
+                INSERT INTO \(table)(ROWID, guid) SELECT 9001, CAST(guid || char(0) || 'suffix' AS BLOB)
+                FROM \(table) WHERE ROWID=\(owner)
+                """)
+            try target.validate(request, deadline: action.deadline)
+            try execReplySQL(path: path, """
+                UPDATE \(table) SET guid = (SELECT CAST(guid AS BLOB) FROM \(table) WHERE ROWID=\(owner))
+                WHERE ROWID=9001
+                """)
+            #expect(throws: MessagesReplyComposerAXError.targetDrift) {
+                try target.validate(request, deadline: action.deadline)
+            }
+            checked.withLock { $0 = true }
+            return .verificationFailed
+        })
+        let args = ["--chat-rowid", "3", "--message-rowid", "71", "--part-index", "2",
+                    "--body", "apple-cli-test reply", "--test-mode", "--execute"]
+        _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(checked.value)
+    }
+
+    @Test(arguments: ["chat", "message", "root", "direct"])
+    func replyPreviewRefusesByteIdenticalBlobGUIDOwner(_ which: String) throws {
+        let fx = try ChatFixture()
+        if which == "direct" {
+            try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        } else {
+            try fx.insertNestedReplyTarget()
+        }
+        let table = which == "chat" ? "chat" : "message"
+        let owner = which == "chat" ? 3 : (which == "message" ? 71 : 70)
+        try fx.exec("INSERT INTO \(table)(ROWID, guid) SELECT 9001, CAST(guid AS BLOB) FROM \(table) WHERE ROWID=\(owner)")
+        let args = ["--chat-rowid", "3", "--message-rowid", which == "direct" ? "70" : "71",
+                    "--part-index", "2", "--body", "apple-cli-test reply", "--test-mode", "--dry-run"]
+        let deps = replyDependencies(fx) { _ in
+            Issue.record("reply preview dispatched a worker")
+            return .timedOut
+        }
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(result.exitCode == AppleExit.usage)
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func groupReplyPreviewReadsExactUTF16Participants(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target", chatRowid: 1)
+        let args = ["--chat-rowid", "1", "--message-rowid", "70", "--part-index", "2",
+                    "--body", "apple-cli-test group", "--dry-run"]
+        var deps = replyDependencies(fx) { _ in
+            Issue.record("group preview dispatched a worker")
+            return .timedOut
+        }
+        deps.performSend = { _ in
+            Issue.record("group preview invoked send")
+            throw AppleError.validation("unexpected send")
+        }
+        deps.captureReplyCleanState = { _, _ in
+            Issue.record("group preview inspected the native composer")
+            throw AppleError.validation("unexpected composer inspection")
+        }
+        deps.verifyReplyCleanState = { _, _, _ in
+            Issue.record("group preview verified native composer cleanup")
+            throw AppleError.validation("unexpected cleanup")
+        }
+        let malformed = encoding == .littleEndian ? "00D8" : "D800"
+        let setups: [(String, Bool)] = [
+            ("'部屋🦋@example.invalid'", true),
+            ("printf('%0512d',1)", true),
+            ("printf('%0513d',1)", false),
+            ("'" + String(repeating: "界", count: 170) + "ab'", true),
+            ("'" + String(repeating: "界", count: 171) + "'", false),
+            ("CAST(X'\(malformed)' AS TEXT)", false),
+            ("char(0) || 'unrelated'", false),
+            ("(SELECT id FROM handle WHERE ROWID=3)", false)
+        ]
+        for (value, valid) in setups {
+            try fx.exec("UPDATE handle SET id=\(value) WHERE ROWID=2")
+            let run = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+            if valid {
+                try #require(run.exitCode == nil, Comment(rawValue: run.stdout))
+                let preview = try payload(from: run.stdout)
+                let target = try #require(preview["target"] as? [String: Any])
+                #expect(target["participant_count"] as? Int == 2)
+                #expect(preview["executed"] as? Bool == false)
+            } else {
+                #expect(run.exitCode != nil, Comment(rawValue: value))
+            }
+        }
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian], [false, true])
+    func directReplyWorkerRevalidatesUTF16Target(_ encoding: ChatFixture.UTF16Encoding, nested: Bool) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        if nested { try fx.insertNestedReplyTarget() }
+        else { try fx.insertReplyTarget(rowid: 70, guid: "reply-target", text: "apple-cli-test 🦋 target") }
+        let row = nested ? "71" : "70"
+        let path = fx.path
+        let checked = LockedBox(false)
+        let deps = replyDependencies(fx, launchObservedWorker: { action in
+            let resolved = try action.resolve()
+            let request = try JSONDecoder().decode(MessagesReplySendRequest.self,
+                                                   from: #require(resolved.command.payload))
+            let target = MessagesReplyWorkerTarget(databasePath: path)
+            try target.validate(request, deadline: action.deadline)
+            let malformed = encoding == .littleEndian ? "00D8" : "D800"
+            try execReplySQL(path: path, "UPDATE message SET text=CAST(X'\(malformed)' AS TEXT) WHERE ROWID=\(row)")
+            #expect(throws: MessagesReplyComposerAXError.targetDrift) {
+                try target.validate(request, deadline: action.deadline)
+            }
+            checked.withLock { $0 = true }
+            return .verificationFailed
+        })
+        let args = ["--chat-rowid", "3", "--message-rowid", row, "--part-index", "2",
+                    "--body", "apple-cli-test reply", "--test-mode", "--execute"]
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(checked.value, Comment(rawValue: result.stdout))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func directReplyPreviewChecksUTF8BinaryOwnerInUTF16Store(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let reader = try SQLiteReader(path: fx.path)
+        let settings = try reader.rows("PRAGMA encoding")
+        try #require(settings.first?.text("encoding")?.lowercased() == encoding.rawValue.lowercased())
+
+        let deps = replyDependencies(fx) { _ in
+            Issue.record("a reply preview dispatched a worker")
+            return .timedOut
+        }
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
+                    "--body", "apple-cli-test reply", "--dry-run"]
+        let unique = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        try #require(unique.exitCode == nil, Comment(rawValue: unique.stdout))
+        let preview = try payload(from: unique.stdout)
+        let target = try #require(preview["target"] as? [String: Any])
+        #expect(target["message_rowid"] as? Int == 70)
+        #expect(target["message_guid"] as? String == "reply-target")
+        #expect(preview["executed"] as? Bool == false)
+
+        // This BLOB contains UTF-8 bytes in both UTF-16 stores.
+        try fx.exec("INSERT INTO message(ROWID, guid) VALUES(9001, X'7265706c792d746172676574')")
+        let ambiguous = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(ambiguous.exitCode == AppleExit.usage)
+        let error = try errorPayload(from: ambiguous.stdout)
+        #expect(error["type"] as? String == AppleErrorType.validation)
+        #expect(error["message"] as? String == "reply message GUID must identify one exact row")
     }
 
     @Test(arguments: ["chat", "message", "root"])
@@ -3326,7 +4018,7 @@ struct MessagesCommandDependencyTests {
         })
         let args = ["--chat-rowid", "3", "--message-rowid", which == "root" ? "71" : "70",
                     "--part-index", "2", "--body", "apple-cli-test reply",
-                    "--experimental-ui-handoff", "--test-mode", "--execute"]
+                    "--test-mode", "--execute"]
         _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(checked.value)
     }
@@ -3342,7 +4034,7 @@ struct MessagesCommandDependencyTests {
             return .timedOut
         }
         let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "0",
-                    "--body", "apple-cli-test reply", "--test-mode", "--experimental-ui-handoff",
+                    "--body", "apple-cli-test reply", "--test-mode",
                     execute ? "--execute" : "--dry-run"]
         let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(result.exitCode == AppleExit.usage)
@@ -3377,6 +4069,19 @@ struct MessagesCommandDependencyTests {
         #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
     }
 
+    @Test(arguments: ["70", "CAST('70' AS BLOB)"])
+    func directReplyPreviewRequiresExclusiveRootMembership(_ edge: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-root")
+        try fx.exec("INSERT INTO chat_message_join VALUES (1, \(edge))")
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test direct preview", "--dry-run"])
+                .run(dependencies: replyDependencies(fx))
+        }
+        #expect(result.exitCode == AppleExit.usage)
+        #expect(!FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation"))
+    }
+
     @Test func nestedReplyWorkerUsesSelectedOwnershipAndBindsRawRelationship() throws {
         let fx = try ChatFixture()
         try fx.insertNestedReplyTarget()
@@ -3396,8 +4101,8 @@ struct MessagesCommandDependencyTests {
             return .verificationFailed
         }
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--body", "apple-cli-test reply",
-                                 "--experimental-ui-handoff", "--test-mode"]).run(dependencies: deps)
+            try ReplySend.parse(Self.nestedPart + ["--body", "apple-cli-test reply",
+                                 "--test-mode"]).run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
     }
@@ -3405,6 +4110,8 @@ struct MessagesCommandDependencyTests {
     @Test(arguments: [
         "UPDATE message SET thread_originator_guid=NULL, thread_originator_part=NULL WHERE ROWID=71;",
         "UPDATE message SET is_from_me=1 WHERE ROWID=70;",
+        "root-content",
+        "UPDATE message SET text='changed' WHERE ROWID=70;",
         "UPDATE message SET guid='changed-root' WHERE ROWID=70;",
         "UPDATE message SET thread_originator_part='2:1' WHERE ROWID=71;",
         "INSERT INTO chat_message_join VALUES (1,70);",
@@ -3417,14 +4124,18 @@ struct MessagesCommandDependencyTests {
             let file = try scratch.directory().appendingPathComponent("apple-cli-test.txt")
             try Data("apple-cli-test attachment".utf8).write(to: file)
             let dbPath = fx.path
+            @Sendable func changeRelationship() throws {
+                if mutation == "root-content" { try editNestedReplyFixtureRoot(path: dbPath) }
+                else { try execReplySQL(path: dbPath, mutation) }
+            }
             let captureCalled = LockedBox(false)
             let deps = replyDependencies(fx, launchObservedWorker: { action in
                 if beforeResolve {
-                    try execReplySQL(path: dbPath, mutation)
+                    try changeRelationship()
                     #expect(throws: Error.self) { _ = try action.resolve() }
                 } else {
                     let resolved = try action.resolve()
-                    try execReplySQL(path: dbPath, mutation)
+                    try changeRelationship()
                     let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
                     #expect(throws: Error.self) { _ = try action.preflight(resolved, context) }
                 }
@@ -3433,7 +4144,7 @@ struct MessagesCommandDependencyTests {
                 captureCalled.withLock { $0 = true }
                 return MessagesReplyCleanStateToken("synthetic")
             })
-            let args = ["--chat-rowid", "3", "--message-rowid", "71", "--experimental-ui-handoff", "--test-mode"] +
+            let args = ["--chat-rowid", "3", "--message-rowid", "71", "--part-index", "2", "--test-mode"] +
                 (attachment ? ["--file", file.path] : ["--body", "apple-cli-test reply"])
             let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
             #expect(result.exitCode == AppleExit.upstream)
@@ -3455,14 +4166,14 @@ struct MessagesCommandDependencyTests {
             return .timedOut
         }
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--body", "apple-cli-test reply",
-                                 "--experimental-ui-handoff", "--test-mode"]).run(dependencies: deps)
+            try ReplySend.parse(Self.nestedPart + ["--body", "apple-cli-test reply",
+                                 "--test-mode"]).run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.permissionDenied)
         #expect(!launched.value)
     }
 
-    @Test(arguments: ["reply-selected", "reply-root"])
+    @Test(arguments: ["reply-selected", "reply-root", "changed"])
     func nestedReplyReportsObservedOriginatorWithoutInventingImmediateParent(observedParent: String) throws {
         let fx = try ChatFixture()
         try fx.insertNestedReplyTarget()
@@ -3475,9 +4186,16 @@ struct MessagesCommandDependencyTests {
             let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
             #expect(try action.preflight(resolved, context) == .requiresMutation)
             try insertReplyResultRow(path: path, rowid: 1_000_000, guid: "nested-sent", text: "apple-cli-test reply",
-                                     base: base, parentGUID: observedParent)
+                                     base: base, parentGUID: observedParent == "changed" ? "reply-root" : observedParent)
+            if observedParent == "changed" { try execReplySQL(path: path, "UPDATE message SET text='changed' WHERE ROWID=70") }
             let response = WorkerResponse(schemaVersion: 1, operationID: operationID, nonce: operationID,
                                           category: .ack, detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
+            if observedParent == "changed" {
+                do { _ = try action.verify(resolved, response, context) }
+                catch { return .childRefusedOrFailed(String(describing: error)) }
+                Issue.record("Expected root mismatch")
+                return .verificationFailed
+            }
             if let proof = try action.verify(resolved, response, context) {
                 verified.withLock { $0 = true }
                 return .observedState(operationID: operationID, verification: proof)
@@ -3485,8 +4203,13 @@ struct MessagesCommandDependencyTests {
             return .verificationFailed
         }
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--body", "apple-cli-test reply",
-                                 "--experimental-ui-handoff", "--test-mode"]).run(dependencies: deps)
+            try ReplySend.parse(Self.nestedPart + ["--body", "apple-cli-test reply",
+                                 "--test-mode"]).run(dependencies: deps)
+        }
+        if observedParent != "reply-root" {
+            #expect(!verified.value && result.exitCode == AppleExit.upstream)
+            #expect(!result.stdout.contains("Two local database samples showed one matching outgoing reply"))
+            return
         }
         #expect(verified.value)
         #expect(result.exitCode == nil)
@@ -3494,8 +4217,8 @@ struct MessagesCommandDependencyTests {
         let output = try payload(from: result.stdout)
         #expect(output["parent_message_guid"] as? String == observedParent)
         #expect(output["sent_message_guid"] as? String == "nested-sent")
-        #expect(output["persisted_parent_matches_requested"] as? Bool == (observedParent == "reply-selected"))
-        #expect(output["reply_relationship"] as? String == (observedParent == "reply-selected" ? "requested-target" : "thread-root"))
+        #expect(output["persisted_parent_matches_requested"] as? Bool == false)
+        #expect(output["reply_relationship"] as? String == "thread-root")
         let originator = try #require(output["observed_thread_originator"] as? [String: Any])
         #expect(originator["message_guid"] as? String == observedParent)
         #expect(originator["native_part"] as? Int == 2)
@@ -3538,8 +4261,8 @@ struct MessagesCommandDependencyTests {
             return "synthetic-clean"
         })
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--body", "apple-cli-test reply",
-                                 "--experimental-ui-handoff", "--test-mode"]).run(dependencies: deps)
+            try ReplySend.parse(Self.nestedPart + ["--body", "apple-cli-test reply",
+                                 "--test-mode"]).run(dependencies: deps)
         }
         #expect(!verified.value)
         #expect(result.exitCode == AppleExit.upstream)
@@ -3574,6 +4297,327 @@ struct MessagesCommandDependencyTests {
         #expect(FileManager.default.fileExists(atPath: fx.homePath + "/messages-automation") == false)
     }
 
+    @Test func replySubstepCannotExtendTheOverallDeadline() {
+        let short = WorkerDeadline.millisecondsFromNow(100)
+        #expect(short.capped(millisecondsFromNow: 10_000) == short)
+        #expect(short.replyDatabaseSampleDeadline == short)
+        let long = WorkerDeadline.millisecondsFromNow(30_000)
+        #expect(long.replyDatabaseSampleDeadline.remainingNanoseconds <= 5_000_000_000)
+        #expect(long.capped(millisecondsFromNow: 100).remainingNanoseconds <= 100_000_000)
+        #expect(WorkerDeadline.millisecondsFromNow(0).capped(millisecondsFromNow: 10_000).expired)
+    }
+
+    private static func serializedPreReturnRefusal(_ reason: String) throws -> String {
+        let response = WorkerResponse(schemaVersion: 1, operationID: UUID(), nonce: UUID(), category: .refused,
+                                      detail: "reply-pre-return:" + reason)
+        let decoded = try JSONDecoder().decode(WorkerResponse.self, from: JSONEncoder().encode(response))
+        return try #require(decoded.detail)
+    }
+
+    @Test(arguments: ["", ":reply-attachment-clipboard-drift"])
+    func contradictoryWorkerPhasePreservesPossibleSendGuidance(_ suffix: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let deps = replyDependencies(fx) { action in
+            let resolved = try action.resolve()
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            #expect(try action.preflight(resolved, context) == .requiresMutation)
+            let wire: [String: Any] = ["schemaVersion": 1, "operationID": UUID().uuidString,
+                "nonce": UUID().uuidString, "category": "refused",
+                "detail": "reply-pre-return:reply-attachment-ownership-after-return-other" + suffix]
+            let response = try JSONDecoder().decode(WorkerResponse.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(response.detail == nil)
+            return .childRefusedOrFailed(response.detail ?? "refused")
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("The send may have occurred. Do not resend."))
+    }
+
+    @Test func preparedFileSurvivesAJournalFailureAfterPublication() throws {
+        let fixture = try ChatFixture()
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let source = try scratch.directory().appendingPathComponent("apple-cli-test-journal.txt")
+        let bytes = Data("apple-cli-test journal".utf8)
+        try bytes.write(to: source)
+        let copy = LockedBox<String?>(nil)
+        let deps = replyDependencies(fixture) { action in
+            try AppleAutomationJournal.withLockedJournalForCheckpointTesting(root: action.stateRoot,
+                deadline: action.deadline.journalDeadline, checkpointHook: .init(target: .afterRename) { _ in
+                    throw AppleError.upstream("synthetic journal checkpoint")
+                }) { lease in
+                    let resolved = try action.resolve()
+                    let payload = try #require(resolved.command.payload)
+                    let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: payload)
+                    copy.withLock { $0 = request.attachmentDraft?.copyPath }
+                    #expect(try action.preflight(resolved, .init(deadline: action.deadline, isCancelled: { false })) == .requiresMutation)
+                    do { _ = try lease.begin(resolved.journalRequest) }
+                    catch {
+                        #expect(try lease.loadSnapshot().pending?.phase == .preparedBeforeHandoff)
+                        return WorkerLauncher.observedBeginFailure(error, lease: lease)
+                    }
+                    Issue.record("Expected journal interruption after publication")
+                    return .verificationFailed
+                }
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--file", source.path, "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("No request reached the reply worker") && result.stdout.contains("journal"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: #require(copy.value))) == bytes)
+    }
+
+    @Test func inheritedACLPreventsFileStaging() throws {
+        let fixture = try scratch.directory()
+        let parent = fixture.appendingPathComponent("acl-parent")
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        var acl: acl_t? = acl_init(1)
+        defer { if let acl { acl_free(UnsafeMutableRawPointer(acl)) } }
+        var entry: acl_entry_t?
+        try #require(acl_create_entry(&acl, &entry) == 0)
+        let grant = try #require(entry)
+        try #require(acl_set_tag_type(grant, ACL_EXTENDED_ALLOW) == 0)
+        var principal = UUID().uuid
+        try #require(acl_set_qualifier(grant, &principal) == 0)
+        try #require(acl_set_permset_mask_np(grant, UInt64(ACL_READ_DATA.rawValue)) == 0)
+        var flags: acl_flagset_t?
+        try #require(acl_get_flagset_np(UnsafeMutableRawPointer(grant), &flags) == 0)
+        try #require(acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) == 0)
+        try #require(acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT) == 0)
+        try #require(acl_set_file(parent.path, ACL_TYPE_EXTENDED, acl) == 0)
+        let state = parent.appendingPathComponent("state")
+        #expect(throws: MessagesReplyComposerParentError.unsafeInputFile) {
+            _ = try openReplyStagingDirectory(stateRoot: state.path, check: {})
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: state.path).isEmpty)
+    }
+
+    @Test func stagingRefusesASymbolicLinkBeforeCreatingAnyCopy() throws {
+        let fixture = try scratch.directory()
+        let state = fixture.appendingPathComponent("state")
+        let other = fixture.appendingPathComponent("other")
+        for path in [state, other] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        try FileManager.default.createSymbolicLink(at: state.appendingPathComponent("reply-attachments"),
+                                                   withDestinationURL: other)
+        #expect(throws: MessagesReplyComposerParentError.unsafeInputFile) {
+            _ = try openReplyStagingDirectory(stateRoot: state.path, check: {})
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: other.path).isEmpty)
+    }
+
+    @Test func replyFailurePhaseRequiresAValidFailureFrame() throws {
+        for prefix in ["reply-pre-return:", "reply-post-chooser:", "reply-post-return:"] {
+            for stage in ["preflight", "open", "post-open-safety", "initial-route", "route-revalidation", "reply-open", "composer-readiness", "cleanup", "verification"] {
+                let reason = prefix + "ax-failure-" + stage
+                let valid = stage != "verification" || prefix == "reply-post-return:"
+                #expect(WorkerOperationResult.failed(reason).detail == (valid ? reason : nil))
+                #expect(WorkerOperationResult(.ack, detail: reason).detail == nil)
+            }
+            #expect(WorkerOperationResult.failed(prefix + "ax-failure-menu-open").detail == nil)
+            let reason = prefix + "reply-composer-text-mismatch"
+            #expect(WorkerOperationResult(.ack, detail: reason).detail == nil)
+            #expect(WorkerOperationResult.failed(reason).detail == reason)
+            let compound = reason + ":reply-attachment-clipboard-drift"
+            #expect(WorkerOperationResult.refused(compound).detail == compound)
+            #expect(WorkerOperationResult.refused(compound + ":extra").detail == nil)
+            #expect(WorkerOperationResult.refused(prefix + "reply-direct-file-staged-for-operator").detail == nil)
+        }
+    }
+
+    @Test func replyAttachmentRechecksSourceAfterValidatingPrivateCopy() throws {
+        let parent = try scratch.directory()
+        let selected = parent.appendingPathComponent("selected")
+        let alternative = parent.appendingPathComponent("alternative")
+        let previous = parent.appendingPathComponent("previous")
+        let staging = parent.appendingPathComponent("scratch")
+        let manager = FileManager.default
+        for dir in [selected, alternative, staging] {
+            try manager.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        let file = selected.appendingPathComponent("report.txt")
+        let bytes = Data("test report".utf8)
+        try bytes.write(to: file)
+        try manager.linkItem(at: file, to: alternative.appendingPathComponent("report.txt"))
+        let source = try PinnedReplyAttachmentSource(rawPath: file.path, home: parent.path)
+        var validated = false
+        #expect(throws: MessagesReplyComposerParentError.unsafeInputFile) {
+            _ = try prepareReplyAttachmentDraftCopy(source: source, scratchRoot: staging.path, deadline: .millisecondsFromNow(5_000)) { evidence, deadline in
+                let url = try validateReplyAttachmentDraftCopy(evidence, deadline: deadline)
+                validated = true
+                try manager.moveItem(at: selected, to: previous)
+                try manager.moveItem(at: alternative, to: selected)
+                return url
+            }
+        }
+        #expect(validated)
+        #expect(try manager.contentsOfDirectory(atPath: staging.path).isEmpty)
+        #expect(try Data(contentsOf: file) == bytes)
+    }
+
+    @Test func cancelledCopyValidationStopsBeforeRecheckingSource() async throws {
+        let parent = try scratch.directory()
+        try await Task {
+            let input = parent.appendingPathComponent("report.txt")
+            let staging = parent.appendingPathComponent("scratch")
+            let manager = FileManager.default
+            try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+            try Data("report".utf8).write(to: input)
+            let source = try PinnedReplyAttachmentSource(rawPath: input.path, home: parent.path)
+            var validated = false
+            do {
+                _ = try prepareReplyAttachmentDraftCopy(source: source, scratchRoot: staging.path,
+                                                       deadline: .millisecondsFromNow(5_000)) { evidence, deadline in
+                    let url = try validateReplyAttachmentDraftCopy(evidence, deadline: deadline)
+                    try manager.moveItem(at: input, to: parent.appendingPathComponent("renamed.txt"))
+                    validated = true
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return url
+                }
+                Issue.record("Cancelled validation continued")
+            } catch WorkerProtocolError.cancelled {
+                #expect(validated)
+                #expect(try manager.contentsOfDirectory(atPath: staging.path).isEmpty)
+            }
+        }.value
+    }
+
+    @Test func cancelledCopyReadStopsBeforeHashOrNextRead() throws {
+        var events: [String] = []
+        do {
+            for _ in 0..<2 {
+                _ = try readReplyStagingChunk({
+                    events.append("read")
+                    return Data([1])
+                }, check: { throw WorkerProtocolError.cancelled })
+                events.append("hash")
+            }
+        } catch WorkerProtocolError.cancelled {
+            #expect(events == ["read"])
+            return
+        }
+        Issue.record("Missing cancellation check")
+    }
+
+    @Test func lateStagingEOFStopsBeforeAnyFurtherFileWork() throws {
+        var events: [String] = []
+        do {
+            _ = try readReplyStagingChunk({
+                events.append("EOF")
+                return nil
+            }, check: {
+                events.append("deadline")
+                throw MessagesAXNavigationError.deadlineExpired
+            })
+            events.append("forward staging")
+        } catch MessagesAXNavigationError.deadlineExpired {
+            events.append("rollback")
+        }
+        #expect(events == ["EOF", "deadline", "rollback"])
+    }
+
+    @Test(arguments: [1, 2])
+    func staleDirectoryCheckVetoesCreation(_ stop: Int) throws {
+        let root = try scratch.directory().appendingPathComponent("state")
+        var calls = 0
+        #expect(throws: WorkerProtocolError.deadlineExpired) {
+            _ = try openReplyStagingDirectory(stateRoot: root.path) {
+                calls += 1
+                if calls == stop { throw WorkerProtocolError.deadlineExpired }
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: root.path) == (stop == 2))
+        #expect(!FileManager.default.fileExists(atPath: root.path + "/reply-attachments"))
+    }
+
+    @Test func expiredStagingCannotStartFileMutation() {
+        var started = false
+        #expect(throws: WorkerProtocolError.deadlineExpired) {
+            _ = try mutateStagedFile(check: { throw WorkerProtocolError.deadlineExpired }) {
+                started = true
+                return 0
+            }
+        }
+        #expect(!started)
+    }
+
+    @Test(arguments: [true, false])
+    func failedStagingHonorsRollbackDeadline(expired: Bool) throws {
+        let parent = try scratch.directory()
+        let input = parent.appendingPathComponent("report.txt")
+        let staging = parent.appendingPathComponent("scratch")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        let bytes = Data("test report".utf8)
+        try bytes.write(to: input)
+        let source = try PinnedReplyAttachmentSource(rawPath: input.path, home: parent.path)
+        var evidence: MessagesReplyAttachmentDraftEvidence?
+        do {
+            _ = try prepareReplyAttachmentDraftCopy(source: source, scratchRoot: staging.path,
+                                                   deadline: .millisecondsFromNow(5_000),
+                                                   cleanupDeadline: .millisecondsFromNow(expired ? 0 : 5_000)) { copy, _ in
+                evidence = copy
+                throw WorkerProtocolError.deadlineExpired
+            }
+            Issue.record("Failed staging unexpectedly succeeded")
+        } catch {
+            let copy = try #require(evidence)
+            if expired {
+                #expect(String(describing: error).contains(copy.directoryPath))
+                #expect(try Data(contentsOf: URL(fileURLWithPath: copy.copyPath)) == bytes)
+            } else {
+                #expect(!FileManager.default.fileExists(atPath: copy.directoryPath))
+            }
+        }
+    }
+
+    @Test(arguments: ["replacement", "symlink", "same-inode"])
+    func replySendRefusesAReplacedSourceDirectoryBeforeStaging(_ replacement: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let parent = try scratch.directory()
+        let selected = parent.appendingPathComponent("selected")
+        let previous = parent.appendingPathComponent("previous")
+        let file = selected.appendingPathComponent("report.txt")
+        try FileManager.default.createDirectory(at: selected, withIntermediateDirectories: false)
+        try Data("first".utf8).write(to: file)
+        let alternative = parent.appendingPathComponent("alternative")
+        if replacement == "same-inode" {
+            try FileManager.default.createDirectory(at: alternative, withIntermediateDirectories: false)
+            try FileManager.default.linkItem(at: file, to: alternative.appendingPathComponent("report.txt"))
+        }
+        let refused = LockedBox(false)
+        let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"]) { action in
+            try FileManager.default.moveItem(at: selected, to: previous)
+            if replacement == "symlink" {
+                try FileManager.default.createSymbolicLink(at: selected, withDestinationURL: previous)
+            } else if replacement == "same-inode" {
+                try FileManager.default.moveItem(at: alternative, to: selected)
+            } else {
+                try FileManager.default.createDirectory(at: selected, withIntermediateDirectories: false)
+                try Data("other".utf8).write(to: file)
+            }
+            do {
+                _ = try action.resolve()
+                Issue.record("staged a file after its source directory changed")
+            } catch MessagesReplyComposerParentError.unsafeInputFile {
+                refused.withLock { $0 = true }
+            }
+            return .requestNotSent("synthetic request not sent")
+        }
+        _ = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--file", file.path, "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(refused.value)
+        #expect(try Data(contentsOf: file) == Data((replacement == "replacement" ? "other" : "first").utf8))
+        #expect(try Data(contentsOf: previous.appendingPathComponent("report.txt")) == Data("first".utf8))
+    }
+
     @Test func replySendAttachmentExecuteAcceptsFilesUnderHomeAndSourceStyleDirectories() throws {
         for variant in ["home", "source"] {
             let fx = try ChatFixture()
@@ -3601,8 +4645,7 @@ struct MessagesCommandDependencyTests {
             }
 
             let result = try captureCommand {
-                try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                     "--file", fileURL.path, "--experimental-ui-handoff", "--test-mode"])
+                try ReplySend.parse(Self.rootPart + ["--file", fileURL.path, "--test-mode"])
                     .run(dependencies: deps)
             }
 
@@ -3613,6 +4656,19 @@ struct MessagesCommandDependencyTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func replySendRequiresExplicitPartBeforeHandoff(file: Bool) throws {
+        let fixture = try ChatFixture()
+        let result = try captureCommand {
+            let content = file ? ["--file", fixture.homePath + "/unstaged.txt"] : ["--body", "reply text"]
+            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--execute"] + content)
+                .run(dependencies: replyDependencies(fixture))
+        }
+        #expect(result.exitCode == AppleExit.usage)
+        #expect(result.stdout.contains("explicit --part-index"))
+        #expect(!FileManager.default.fileExists(atPath: fixture.homePath + "/messages-automation"))
+    }
+
     @Test func replySendRequiresExactlyOneBodyOrFileInput() throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
@@ -3621,21 +4677,233 @@ struct MessagesCommandDependencyTests {
         let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"])
 
         let both = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--file", fileURL.path, "--dry-run", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--file", fileURL.path, "--dry-run", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(both.exitCode == AppleExit.usage)
 
         let neither = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--dry-run", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--dry-run", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(neither.exitCode == AppleExit.usage)
     }
 
-    @Test func replySendAttachmentRequestNotSentCleansPreparedCopy() throws {
+    @Test func replyTextRejectsAnInlineAttachmentMarker() throws {
+        let fx = try ChatFixture()
+        let deps = replyDependencies(fx) { _ in Issue.record("invalid text launched a worker"); return .timedOut }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test a\u{fffc}b", "--dry-run", "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.usage)
+        #expect(result.stdout.contains("U+FFFC"))
+        #expect(!result.stdout.contains("staged-for-operator"))
+    }
+
+    @Test(arguments: ["setup", "setup-protocol", "setup-intact", "cancel-after-spawn", "transition-after-spawn"])
+    func setupFailureRequiresDurableNoDeliveryToRemoveReplyCopy(_ stage: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let source = try scratch.directory().appendingPathComponent("apple-cli-test-journal.txt")
+        let bytes = Data("synthetic journal failure".utf8)
+        try bytes.write(to: source)
+        let prepared = LockedBox<String?>(nil)
+        let deps = replyDependencies(fx) { action in
+            let journalFile = URL(fileURLWithPath: action.stateRoot).appendingPathComponent("automation-state.json")
+            let saved = journalFile.appendingPathExtension("fixture")
+            let cancelled = LockedBox(false)
+            let damageJournal: @Sendable () throws -> Void = {
+                try FileManager.default.copyItem(at: journalFile, to: saved)
+                try Data("invalid fixture state".utf8).write(to: journalFile, options: .atomic)
+            }
+            let launcher = !stage.hasPrefix("setup") ? WorkerLauncher(testSpawnedPIDHook: { _ in
+                do { try damageJournal() } catch { Issue.record("Could not alter fixture journal") }
+                cancelled.withLock { $0 = stage == "cancel-after-spawn" }
+            }) : WorkerLauncher(testIO: FailedReplySetupIO {
+                if stage == "setup-intact" { throw WorkerProtocolError.malformedFrame }
+                try damageJournal()
+                if stage == "setup-protocol" { throw WorkerProtocolError.malformedFrame }
+            })
+            let result = try launcher.launchObserved(WorkerObservedAction(stateRoot: action.stateRoot, deadline: action.deadline,
+                isCancelled: { cancelled.value }, stoppedBeforeDispatch: action.stoppedBeforeDispatch, resolve: {
+                    let resolution = try action.resolve()
+                    let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: #require(resolution.command.payload))
+                    prepared.withLock { $0 = request.attachmentDraft?.copyPath }
+                    return resolution
+                }, preflight: action.preflight, verify: action.verify))
+            if stage == "setup-intact" {
+                let state = try readReactionJournalSnapshot(root: action.stateRoot)
+                #expect(state.pending == nil && state.receipts.map(\.disposition) == [.noDelivery])
+                return result
+            }
+            #expect(result.description == "protocolViolation(no-delivery-journal-unverified)")
+            try Data(contentsOf: saved).write(to: journalFile, options: .atomic)
+            let state = try readReactionJournalSnapshot(root: action.stateRoot)
+            #expect(state.pending?.phase == .preparedBeforeHandoff && state.receipts.isEmpty)
+            return result
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--file", source.path,
+                                 "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let copy = try #require(prepared.value)
+        if stage == "setup-intact" {
+            #expect(!FileManager.default.fileExists(atPath: copy))
+            #expect(result.stdout.contains("No request reached the reply worker"))
+            return
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: copy)) == bytes)
+        let detail = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        #expect(detail.contains("No request reached the reply worker") && detail.contains("journal"))
+        #expect(!detail.contains("may have occurred") && !detail.contains("staged-for-operator"))
+        #expect(detail.contains(URL(fileURLWithPath: copy).deletingLastPathComponent().path))
+    }
+
+    @Test(arguments: ["reply-direct-file-staged-for-operator", "reply-group-file-staged-for-operator"],
+          [WorkerResponseCategory.ack, .failed, .refused])
+    func decodedWorkerFrameDiscardsObsoleteStageLabels(_ label: String, category: WorkerResponseCategory) throws {
+        let wire: [String: Any] = [
+            "schemaVersion": 1, "operationID": UUID().uuidString, "nonce": UUID().uuidString,
+            "category": category.rawValue, "detail": label
+        ]
+        let bytes = try JSONSerialization.data(withJSONObject: wire)
+        let result = try JSONDecoder().decode(WorkerResponse.self, from: bytes)
+        #expect(result.detail == nil)
+    }
+
+    @Test(arguments: ["stage", "wrong-kind", "protocol-direct", "protocol-group", "refused-file", "unmarked-file", "ax-cleanup"])
+    func obsoleteStageLabelsNeverAuthorizeManualSend(_ scenario: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let source = try scratch.directory().appendingPathComponent("apple-cli-test-stage.txt")
+        let bytes = Data("synthetic attachment".utf8)
+        try bytes.write(to: source)
+        let copy = LockedBox<String?>(nil)
+        let deps = replyDependencies(fx) { action in
+            try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { journal in
+                let resolution = try action.resolve()
+                let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: #require(resolution.command.payload))
+                #expect(request.threadWitness == nil)
+                let draft = try #require(request.attachmentDraft)
+                copy.withLock { $0 = draft.copyPath }
+                let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+                #expect(try action.preflight(resolution, context) == .requiresMutation)
+                let operation = try journal.begin(resolution.journalRequest)
+                try journal.markUncertainAfterHandoff(operationID: operation)
+                for label in ["reply-group-file-staged-for-operator", "reply-direct-file-staged-for-operator"] {
+                    #expect(WorkerOperationResult(.failed, detail: label).detail == nil)
+                    #expect(WorkerOperationResult(.ack, detail: label).detail == nil)
+                }
+                let stage = WorkerOperationResult.refused("reply-direct-file-staged-for-operator")
+                #expect(WorkerOperationResult.refused("reply-direct-file-staged-for-operator:extra").detail == nil)
+                switch scenario {
+                case "stage":
+                    #expect(stage.detail == nil)
+                    return .childRefusedOrFailed("reply-direct-file-staged-for-operator")
+                case "wrong-kind": return .childRefusedOrFailed("reply-group-file-staged-for-operator")
+                case "ax-cleanup": return .childRefusedOrFailed(try Self.serializedPreReturnRefusal("ax-failure-cleanup"))
+                case "refused-file": return .childRefusedOrFailed(try Self.serializedPreReturnRefusal("reply-attachment-draft-unverified"))
+                case "unmarked-file": return .childRefusedOrFailed("reply-attachment-draft-unverified")
+                case "protocol-group": return .protocolViolation("reply-group-file-staged-for-operator")
+                default: return .protocolViolation("reply-direct-file-staged-for-operator")
+                }
+            }
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--file", source.path,
+                                 "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let message = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        #expect(!message.contains("press Send yourself"))
+        #expect(!message.contains("reply-group-file-staged-for-operator"))
+        #expect(!message.contains("reply-direct-file-staged-for-operator"))
+        if scenario == "ax-cleanup" {
+            #expect(message.contains("ax-failure-cleanup. The worker received the request but did not attempt to send the reply"))
+            #expect(!message.contains("Undo Send"))
+        }
+        if scenario == "refused-file" || scenario == "unmarked-file" {
+            #expect(message.contains("The worker received the request but did not attempt to send the reply") == (scenario == "refused-file"))
+            #expect(message.contains("Undo Send") == (scenario == "unmarked-file"))
+        }
+        let staged = URL(fileURLWithPath: try #require(copy.value))
+        #expect(message.contains(staged.deletingLastPathComponent().path))
+        #expect(try Data(contentsOf: staged) == bytes)
+        let state = try readReactionJournalSnapshot(root: fx.homePath + "/messages-automation")
+        #expect(state.pending != nil && state.receipts.isEmpty)
+    }
+
+    @Test func expiredReplySkipsInputContactsDatabaseAndWorker() throws {
+        let fixture = try ChatFixture()
+        var dependencies = replyDependencies(fixture) { _ in
+            Issue.record("Expired reply launched the worker")
+            return .timedOut
+        }
+        dependencies.loadAddressBook = {
+            Issue.record("Expired reply loaded Contacts")
+            return AddressBook()
+        }
+        dependencies.replyDatabaseLocation = { _ in
+            Issue.record("Expired reply reached the database")
+            throw WorkerProtocolError.deadlineExpired
+        }
+        dependencies.requireReplyFileBuild = { Issue.record("Expired reply checked the chooser build") }
+        let target = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--test-mode"]
+        for payload in [["--body", "apple-cli-test expired"], ["--file", "/not-a-fixture/expired.txt"]] {
+            let result = try captureCommand {
+                try ReplySend.parse(target + payload).run(dependencies: dependencies, deadline: .millisecondsFromNow(0))
+            }
+            #expect(result.exitCode != nil)
+            #expect(result.stdout.contains("deadline-expired"), "Expected deadline error: \(result.stdout)")
+        }
+    }
+
+    @Test func nonemptyReplyClipboardStopsBeforeJournalOrPrivateCopy() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let file = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        try Data("apple-cli-test attachment".utf8).write(to: file)
+        var dependencies = replyDependencies(fx) { _ in
+            Issue.record("A file with an occupied clipboard reached the worker")
+            return .timedOut
+        }
+        let checked = LockedBox(false)
+        dependencies.requireEmptyReplyClipboard = { _ in
+            checked.withLock { $0 = true }
+            throw MessagesReplyComposerAXError.replyAttachmentClipboardNotEmpty
+        }
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--file", file.path, "--test-mode"]
+        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let preview = try captureCommand { try ReplySend.parse(args + ["--dry-run"]).run(dependencies: dependencies) }
+        #expect(preview.exitCode == nil && !checked.value)
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: dependencies) }
+        #expect(checked.value && result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("empty clipboard before staging"))
+        #expect(!FileManager.default.fileExists(atPath: stateRoot))
+    }
+
+    @Test func unverifiedFileBuildStopsBeforeJournalOrPrivateCopy() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let file = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        try Data("apple-cli-test attachment".utf8).write(to: file)
+        var dependencies = replyDependencies(fx) { _ in
+            Issue.record("A refused build reached the worker")
+            return .timedOut
+        }
+        dependencies.requireReplyFileBuild = { throw MessagesReplyComposerAXError.replyAttachmentChooserBuildUnverified }
+        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--file", file.path, "--test-mode"]).run(dependencies: dependencies)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("reply-attachment-chooser-build-unverified"))
+        #expect(!FileManager.default.fileExists(atPath: stateRoot))
+    }
+
+    @Test(arguments: [false, true])
+    func replySendAttachmentRequestNotSentCleansPreparedCopy(setup: Bool) throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
         let fileURL = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
@@ -3648,21 +4916,22 @@ struct MessagesCommandDependencyTests {
             let draft = try #require(request.attachmentDraft)
             preparedCopy.withLock { $0 = draft.copyPath }
             #expect(FileManager.default.fileExists(atPath: draft.copyPath) == true)
-            return .requestNotSent("synthetic request not sent")
+            return setup ? .spawnOrSetupFailedBeforeRequest("setup failed") : .requestNotSent("synthetic request not sent")
         }
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--file", fileURL.path, "--experimental-ui-handoff", "--test-mode"])
+                                 "--file", fileURL.path, "--test-mode"])
                 .run(dependencies: deps)
         }
 
         #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("No request reached the reply worker"))
         let copy = try #require(preparedCopy.value)
         #expect(FileManager.default.fileExists(atPath: copy) == false)
     }
 
-    @Test(arguments: ["launcher-error", "timeout", "cancelled"])
+    @Test(arguments: ["launcher-error", "timeout", "cancelled", "cancelled-after-preflight", "cancelled-with-changed-copy", "cancelled-after-spawn"])
     func replySendAttachmentFailureBeforeHandoffCleansPreparedCopy(_ outcome: String) throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
@@ -3684,32 +4953,67 @@ struct MessagesCommandDependencyTests {
                 throw AppleError.upstream("synthetic launcher failure before handoff")
             }
             let cancelled = outcome == "cancelled"
-            let launcher = WorkerLauncher(testSpawnedPIDHook: { _ in Issue.record("Unexpected worker dispatch") })
+            let stopped = LockedBox(false)
+            let launcher = WorkerLauncher(testSpawnedPIDHook: { _ in
+                if outcome == "cancelled-after-spawn" {
+                    stopped.withLock { $0 = true }
+                } else {
+                    Issue.record("Unexpected worker dispatch")
+                }
+            })
             let result = try launcher.launchObserved(WorkerObservedAction(
-                stateRoot: action.stateRoot, deadline: action.deadline, resolve: resolve,
-                preflight: { resolved, _ in
+                stateRoot: action.stateRoot, deadline: action.deadline,
+                isCancelled: { stopped.value }, stoppedBeforeDispatch: action.stoppedBeforeDispatch, resolve: resolve,
+                preflight: { resolved, workerContext in
+                    if outcome.hasPrefix("cancelled-") {
+                        let result = try action.preflight(resolved, workerContext)
+                        if outcome == "cancelled-with-changed-copy" {
+                            let copy = try #require(preparedCopy.value)
+                            try Data("replacement".utf8).write(to: URL(fileURLWithPath: copy), options: .atomic)
+                        }
+                        if outcome != "cancelled-after-spawn" { stopped.withLock { $0 = true } }
+                        return result
+                    }
                     let context = WorkerObservedContext(deadline: cancelled ? action.deadline : .millisecondsFromNow(0),
                                                         isCancelled: { cancelled })
                     return try action.preflight(resolved, context)
                 }, verify: action.verify))
-            #expect(result.description == (cancelled ? "cancelled" : "timedOut"))
+            #expect(result.description == (outcome.hasPrefix("cancelled") ? "cancelled" : "timedOut"))
             let snapshot = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot,
                                                                         deadline: .millisecondsFromNow(1_000)) { lease in
                 try lease.loadSnapshot()
             }
             #expect(snapshot.pending == nil)
+            if outcome == "cancelled-after-spawn" {
+                #expect(stopped.value)
+                #expect(snapshot.receipts.map(\.disposition) == [.noDelivery])
+            }
             return result
         }
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--file", fileURL.path, "--experimental-ui-handoff", "--test-mode"])
+                                 "--file", fileURL.path, "--test-mode"])
                 .run(dependencies: deps)
         }
 
         #expect(result.exitCode == AppleExit.upstream)
         let copy = try #require(preparedCopy.value)
-        #expect(FileManager.default.fileExists(atPath: copy) == false)
+        if outcome != "launcher-error" {
+            let message = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+            #expect(message.contains("No request reached the reply worker"))
+            #expect(!message.contains("send may have occurred"))
+        }
+        if outcome == "cancelled-with-changed-copy" {
+            #expect(try Data(contentsOf: URL(fileURLWithPath: copy)) == Data("replacement".utf8))
+            let diagnostic = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+            #expect(diagnostic.contains("No request reached the reply worker"))
+            #expect(!diagnostic.contains("send may have occurred"))
+            #expect(diagnostic.contains("Private copy cleanup was incomplete"))
+            #expect(diagnostic.contains(URL(fileURLWithPath: copy).deletingLastPathComponent().path))
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: copy))
+        }
     }
 
     @Test(arguments: [false, true])
@@ -3732,7 +5036,7 @@ struct MessagesCommandDependencyTests {
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--file", fileURL.path, "--experimental-ui-handoff", "--test-mode"])
+                                 "--file", fileURL.path, "--test-mode"])
                 .run(dependencies: deps)
         }
 
@@ -3741,13 +5045,14 @@ struct MessagesCommandDependencyTests {
         #expect(message.contains(protocolViolation ? "synthetic malformed reply" : "target-drift-verification"))
         #expect(message.contains("send may have occurred"))
         #expect(message.contains("Do not resend"))
+        #expect(message.contains("imessage-cli undo-send OUTGOING_MESSAGE_GUID"))
         #expect(message.contains("messages automation recover"))
         #expect(message.contains("messages automation status"))
         let copy = try #require(preparedCopy.value)
         #expect(FileManager.default.fileExists(atPath: copy) == true)
     }
 
-    @Test(arguments: ["success", "cancelled", "timeout", "journal-failure", "cleanup-failure"])
+    @Test(arguments: ["success", "cancelled", "timeout", "journal-failure", "publication-failure", "cleanup-failure"])
     func replySendAttachmentRetainsCopyUntilDurableSuccess(finish: String) throws {
         let fx = try ChatFixture()
         try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
@@ -3780,6 +5085,25 @@ struct MessagesCommandDependencyTests {
             switch finish {
             case "cancelled": return .cancelled
             case "timeout": return .timedOut
+            case "publication-failure":
+                let op = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                    let op = try lease.begin(resolved.journalRequest)
+                    try lease.markUncertainAfterHandoff(operationID: op)
+                    return op
+                }
+                try AppleAutomationJournal.withLockedJournalForCheckpointTesting(root: action.stateRoot,
+                    deadline: action.deadline.journalDeadline, checkpointHook: .init(target: .afterRename) { _ in
+                        throw AppleError.upstream("synthetic terminal journal failure")
+                    }) { lease in
+                        #expect(throws: (any Error).self) { try lease.recordObservedState(operationID: op) }
+                    }
+                try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { next in
+                    let snapshot = try next.loadSnapshot()
+                    #expect(snapshot.pending?.operationID == op && snapshot.pending?.phase == .uncertainAfterHandoff)
+                    #expect(snapshot.receipts.isEmpty)
+                    #expect(throws: (any Error).self) { _ = try next.begin(resolved.journalRequest) }
+                }
+                return .protocolViolation("journal-binding")
             case "journal-failure": return .protocolViolation("synthetic journal commit failure")
             case "cleanup-failure": try Data("changed copy".utf8).write(to: URL(fileURLWithPath: draft.copyPath))
             default: break
@@ -3789,12 +5113,12 @@ struct MessagesCommandDependencyTests {
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--file", fileURL.path, "--experimental-ui-handoff", "--test-mode"])
+                                 "--file", fileURL.path, "--test-mode"])
                 .run(dependencies: deps)
         }
 
         let copy = try #require(preparedCopy.value)
-        if ["cancelled", "timeout", "journal-failure"].contains(finish) {
+        if ["cancelled", "timeout", "journal-failure", "publication-failure"].contains(finish) {
             #expect(result.exitCode == AppleExit.upstream)
             #expect(FileManager.default.fileExists(atPath: copy))
             return
@@ -3848,12 +5172,45 @@ struct MessagesCommandDependencyTests {
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", maxText, "--experimental-ui-handoff", "--test-mode"])
+                                 "--body", maxText, "--test-mode"])
                 .run(dependencies: deps)
         }
 
         #expect(result.exitCode == AppleExit.usage)
+        try fx.exec("UPDATE chat SET guid='iMessage;-;+12125550100' WHERE ROWID=3;")
+        try fx.exec("UPDATE message SET guid='ordinary-target' WHERE ROWID=70;")
+        try fx.exec("UPDATE handle SET id='+12125550100' WHERE ROWID=1;")
+        let escaped = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", String(repeating: "\"", count: 2048), "--dry-run"]).run(dependencies: deps)
+        }
+        #expect(escaped.exitCode == AppleExit.usage)
+        #expect(try errorPayload(from: escaped.stdout)["message"] as? String ==
+            "The encoded reply exceeds 4,096 bytes including the target, roster and content. Try a shorter reply.")
         #expect(launched.value == false)
+    }
+
+    @Test(arguments: [false, true])
+    func directReplyRefusesPartRangeChangeBeforeResolution(attachment: Bool) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let body = "apple-cli-test target"
+        let changed = commandNativeArchive(body, [
+            (commandNativePartKey, NSNumber(value: 2), commandReactionRange(body, "apple-cli-test"))
+        ])
+        let file = try scratch.directory().appendingPathComponent("apple-cli-test.txt")
+        try Data("apple-cli-test attachment".utf8).write(to: file)
+        let dbPath = fx.path
+        let reachedResolve = LockedBox(false)
+        let deps = replyDependencies(fx) { action in
+            try replaceReplyAttributedBody(path: dbPath, rowid: 70, body: changed)
+            reachedResolve.withLock { $0 = true }
+            #expect(throws: Error.self) { _ = try action.resolve() }
+            return .verificationFailed
+        }
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--test-mode"] +
+            (attachment ? ["--file", file.path] : ["--body", "apple-cli-test reply"])
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(reachedResolve.value && result.exitCode == AppleExit.upstream)
     }
 
     @Test func replySendPreflightRefusesTargetDriftBeforeWorkerMutation() throws {
@@ -3871,8 +5228,7 @@ struct MessagesCommandDependencyTests {
         }
 
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
@@ -3913,12 +5269,41 @@ struct MessagesCommandDependencyTests {
             }
 
             let result = try captureCommand {
-                try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                     "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+                try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                     .run(dependencies: deps)
             }
             #expect(result.exitCode == AppleExit.upstream, Comment(rawValue: drift + result.stdout))
         }
+    }
+
+    @Test(arguments: [false, true])
+    func cancellationOfCallingTaskStopsReplyBeforeHandoff(file: Bool) async throws {
+        try await Task {
+            let fx = try ChatFixture()
+            try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+            let input = URL(fileURLWithPath: fx.homePath).appendingPathComponent("apple-cli-test-cancelled.txt")
+            if file { try Data("synthetic attachment".utf8).write(to: input) }
+            let inspected = LockedBox(false)
+            let handoffAttempted = LockedBox(false)
+            let deps = replyDependencies(fx, launchObservedWorker: { action in
+                try WorkerLauncher(testIO: FailedReplySetupIO { handoffAttempted.withLock { $0 = true } }).launchObserved(action)
+            }, captureReplyCleanState: { _, _ in
+                inspected.withLock { $0 = true }
+                withUnsafeCurrentTask { $0?.cancel() }
+                return MessagesReplyCleanStateToken("synthetic")
+            })
+            let result = try captureCommand {
+                try ReplySend.parse(Self.rootPart + ["--test-mode"] + (file ? ["--file", input.path] : ["--body", "apple-cli-test reply"])).run(dependencies: deps)
+            }
+            #expect(inspected.value && Task.isCancelled && !handoffAttempted.value)
+            #expect(result.exitCode == AppleExit.upstream)
+            let state = try readReactionJournalSnapshot(root: fx.homePath + "/messages-automation")
+            #expect(state.pending == nil && state.receipts.isEmpty)
+            if file {
+                let scratch = fx.homePath + "/messages-automation/reply-attachments"
+                #expect(try FileManager.default.contentsOfDirectory(atPath: scratch).isEmpty)
+            }
+        }.value
     }
 
     @Test func replySendVerifyHonorsCancellationBeforeDBPolling() throws {
@@ -3937,8 +5322,7 @@ struct MessagesCommandDependencyTests {
         }
 
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
@@ -3971,7 +5355,7 @@ struct MessagesCommandDependencyTests {
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", nested ? "71" : "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+                                 "--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
@@ -3997,8 +5381,7 @@ struct MessagesCommandDependencyTests {
         }
 
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == nil, Comment(rawValue: result.stdout))
@@ -4027,8 +5410,7 @@ struct MessagesCommandDependencyTests {
         })
 
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
@@ -4064,14 +5446,406 @@ struct MessagesCommandDependencyTests {
         })
 
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
     }
 
-    @Test func replySendVerifyAcceptsBothCleanACKDetailsWithIndependentParentProof() throws {
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian], ["chat", "text-attachment", "text-multipart", "file-attachment", "file-archive", "file-null-ack", "file-null-lost", "file-multipart", "file-misplaced-marker"])
+    func malformedReplyReceiptRefusesSuccessAndSavedGuidance(_ encoding: ChatFixture.UTF16Encoding, _ defect: String) throws {
+        let fixture = try ChatFixture(utf16Encoding: encoding)
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let path = fixture.path, base = fixture.base
+        let input = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        let bytes = Data("synthetic receipt".utf8)
+        try bytes.write(to: input)
+        let saved = URL(fileURLWithPath: fixture.homePath).appendingPathComponent("Library/Messages/Attachments/zz/saved.bin")
+        let file = defect.hasPrefix("file-")
+        let attempts = LockedBox(0)
+        let staged = LockedBox<String?>(nil)
+        let deps = replyDependencies(fixture, allowedRecipients: ["+12125550100"]) { action in
+            if defect.hasPrefix("file-null") {
+                // Production creates the private journal before preparing the staged file.
+                _ = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { try $0.loadSnapshot() }
+            }
+            let resolved = try action.resolve()
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            #expect(try action.preflight(resolved, context) == .requiresMutation)
+            attempts.withLock { $0 += 1 }
+            if defect.hasPrefix("file-null") {
+                try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                    let id = try lease.begin(resolved.journalRequest)
+                    try lease.markUncertainAfterHandoff(operationID: id)
+                }
+                let wire = try #require(resolved.command.payload)
+                let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: wire)
+                staged.withLock { $0 = request.attachmentDraft?.copyPath }
+            }
+            if file {
+                try bytes.write(to: saved)
+                try insertAttachmentReplyResultRow(path: path, rowid: 1000, guid: "saved", attachmentRowid: 900,
+                    attachmentGUID: "same-guid", filename: "~/Library/Messages/Attachments/zz/saved.bin", totalBytes: bytes.count, base: base)
+            } else {
+                try insertReplyResultRow(path: path, rowid: 1000, guid: "saved", text: "apple-cli-test reply", base: base)
+            }
+            switch defect {
+            case "chat": try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES(1,X'31303030')")
+            case "text-multipart":
+                let text = "apple-cli-test reply"
+                let archive = commandNativeArchive(text, [
+                    (commandNativePartKey, NSNumber(value: 0), NSRange(location: 0, length: 6)),
+                    (commandNativePartKey, NSNumber(value: 1), NSRange(location: 6, length: text.utf16.count - 6))
+                ])
+                #expect(NativeMessageParts.decode(archive, requireExactText: true).nativeParts?.count == 2)
+                try replaceReplyAttributedBody(path: path, rowid: 1000, body: archive)
+            case "file-multipart", "file-misplaced-marker":
+                let text = "\u{fffc}\n"
+                let fileOffset = defect == "file-multipart" ? 0 : 1
+                let archive = commandNativeArchive(text, [
+                    (commandNativeFileKey, "same-guid", NSRange(location: fileOffset, length: 1)),
+                    (commandNativePartKey, NSNumber(value: 0), NSRange(location: 0, length: 1)),
+                    (commandNativePartKey, NSNumber(value: 1), NSRange(location: 1, length: 1))
+                ])
+                let parts = try #require(NativeMessageParts.decode(archive, requireExactText: true).nativeParts)
+                #expect(parts.count == 2 && parts[fileOffset].attachmentGUID == "same-guid")
+                try replaceReplyAttributedBody(path: path, rowid: 1000, body: archive)
+            case "file-null-ack", "file-null-lost":
+                try execReplySQL(path: path, "UPDATE message SET attributedBody=NULL WHERE ROWID=1000")
+            case "file-archive":
+                let marker = "\u{fffc}\n"
+                let archive = commandNativeArchive(marker, [
+                    (commandNativeFileKey, "same-guid", NSRange(location: 0, length: 2)),
+                    (commandNativePartKey, NSNumber(value: 0), NSRange(location: 0, length: 1)),
+                    (commandNativePartKey, NSNumber(value: 1), NSRange(location: 1, length: 1))
+                ])
+                #expect(NativeMessageParts.decode(archive, requireExactText: true).nativeParts?.compactMap(\.attachmentGUID) == ["same-guid", "same-guid"])
+                try replaceReplyAttributedBody(path: path, rowid: 1000, body: archive)
+            default: try execReplySQL(path: path, "INSERT INTO message_attachment_join VALUES(X'31303030',901)")
+            }
+            if defect == "file-null-lost" { return .childRefusedOrFailed("truncated-frame") }
+            let id = UUID()
+            let ack = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack,
+                                     detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
+            #expect(try action.verify(resolved, ack, context) == nil)
+            return .childRefusedOrFailed("target-drift-verification")
+        }
+        let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--test-mode"]
+            + (file ? ["--file", input.path] : ["--body", "apple-cli-test reply"])
+        let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains(defect == "file-null-lost" ? "truncated-frame" : "target-drift-verification"))
+        #expect(!result.stdout.contains("Two local database samples showed one matching outgoing reply"))
+        if defect.hasPrefix("file-null") {
+            #expect(attempts.value == 1)
+            let copy = try #require(staged.value)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: copy)) == bytes)
+            let snapshot = try Self.replyState(fixture.homePath)
+            #expect(snapshot.pending?.phase == .uncertainAfterHandoff && snapshot.receipts.isEmpty)
+        }
+    }
+
+    @Test(arguments: ["reply-pre-return:ax-failure-verification",
+                      "reply-pre-return:reply-composer-cleanup-failed",
+                      "reply-pre-return:reply-composer-possible-draft-remains",
+                      "reply-pre-return:reply-composer-possible-draft-remains:reply-attachment-clipboard-drift",
+                      "reply-post-chooser:reply-composer-possible-draft-remains",
+                      "reply-pre-return:reply-composer-cleanup-failed:reply-attachment-clipboard-drift",
+                      "reply-post-chooser:reply-composer-cleanup-failed",
+                      "reply-pre-return:target-drift-verification-window-mismatch",
+                      "reply-pre-return:reply-attachment-ownership-after-paste-retained-panel",
+                      "reply-pre-return:reply-attachment-ownership-before-return-field-focus",
+                      "reply-post-chooser:ax-failure-verification:reply-attachment-clipboard-drift"])
+    func contradictoryReplyFrameCannotClaimNoSend(_ detail: String) throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"]) { action in
+            let id = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                let resolved = try action.resolve()
+                let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+                #expect(try action.preflight(resolved, context) == .requiresMutation)
+                let id = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: id)
+                return id
+            }
+            let base = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .failed)
+            var wire = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as? [String: Any])
+            wire["detail"] = detail
+            let response = try JSONDecoder().decode(WorkerResponse.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(response.detail == nil)
+            return .childRefusedOrFailed(response.failureReason)
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let advice = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        #expect(!advice.contains("did not attempt") && advice.contains("Do not resend"))
+        #expect(advice.contains("The send may have occurred"))
+        let journal = try Self.replyState(fx.homePath)
+        #expect(journal.pending?.phase == .uncertainAfterHandoff && journal.receipts.isEmpty)
+    }
+
+    @Test func combinedReplyFailureSurvivesWireAndPreservesPendingHandoff() throws {
+        let fx = try ChatFixture()
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let input = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        try Data("test".utf8).write(to: input)
+        let detail = "target-drift:reply-attachment-clipboard-drift"
+        let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"]) { action in
+            let id = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                // The production launcher locks the private journal before staging the file.
+                let resolved = try action.resolve()
+                let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+                #expect(try action.preflight(resolved, context) == .requiresMutation)
+                let id = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: id)
+                return id
+            }
+            let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .refused, detail: detail)
+            let frame = try JSONDecoder().decode(WorkerResponse.self, from: JSONEncoder().encode(response))
+            let reported = try #require(frame.detail)
+            #expect(reported == detail)
+            let invalidACK = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack, detail: detail)
+            let decodedACK = try JSONDecoder().decode(WorkerResponse.self, from: JSONEncoder().encode(invalidACK))
+            #expect(decodedACK.detail == nil)
+            #expect(WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .refused,
+                                   detail: "private-value:reply-attachment-clipboard-drift").detail == nil)
+            return .childRefusedOrFailed(reported)
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
+                                 "--file", input.path, "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream && result.stdout.contains(detail))
+        let advice = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        #expect(!advice.contains("The worker received the request but did not attempt to send the reply"))
+        #expect(advice.contains("Inspect the panel, the saved thread"))
+        #expect(advice.contains("The send may have occurred") && advice.contains("Do not resend"))
+        let journal = try AppleAutomationJournal.withLockedJournal(root: fx.homePath + "/messages-automation",
+            deadline: WorkerDeadline.millisecondsFromNow(5000).journalDeadline) { try $0.loadSnapshot() }
+        #expect(journal.pending?.phase == .uncertainAfterHandoff && journal.receipts.isEmpty)
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func savedGroupGUIDRefusesAmbiguousUTF16Roster(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fixture = try ChatFixture(utf16Encoding: encoding)
+        let deps = replyDependencies(fixture)
+        let args = ["--chat-guid", "iMessage;+;chat999"]
+        let clean = try captureCommand { try ResolveGroup.parse(args).run(dependencies: deps) }
+        #expect(clean.exitCode == nil)
+        #expect(try payload(from: clean.stdout)["status"] as? String == "matched")
+        try fixture.exec("INSERT INTO chat_handle_join VALUES(X'31',1)")
+        let ambiguous = try captureCommand { try ResolveGroup.parse(args).run(dependencies: deps) }
+        #expect(ambiguous.exitCode != nil)
+        #expect(ambiguous.stdout.contains("ambiguous"))
+    }
+
+    @Test func unwitnessedTextChecksAttachmentCacheColumnBeforeDispatch() throws {
+        let fixture = try ChatFixture()
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        try fixture.exec("ALTER TABLE message DROP COLUMN cache_has_attachments")
+        let dependencies = replyDependencies(fixture, allowedRecipients: ["+12125550100"]) { action in
+            let resolved = try action.resolve()
+            _ = try action.preflight(resolved, WorkerObservedContext(deadline: action.deadline, isCancelled: { false }))
+            Issue.record("Missing receipt column authorized dispatch")
+            return .verificationFailed
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", "apple-cli-test reply", "--test-mode"]).run(dependencies: dependencies)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        #expect(result.stdout.contains("cache_has_attachments"))
+    }
+
+    @Test(arguments: ["exact", "old-date", "future-date", "relationship-count", "concurrent-send", "post-return-focus", "post-return-wrong-part", "journal-failure", "journal-reload", "lost-response", "lost-response-wrong-part", "launcher-cancelled", "deadline-expiry", "wrong-part", "duplicate", "missing"])
+    func replySendReportsSavedTextSeparatelyFromPanelFailure(_ resultKind: String) throws {
+        let fixture = try ChatFixture()
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let path = fixture.path
+        let base = fixture.base
+        let body = "apple-cli-test saved reply"
+        let cancelled = LockedBox(false)
+        let readsAfterCancellation = LockedBox(0)
+        var dependencies = replyDependencies(fixture, allowedRecipients: ["+12125550100"]) { action in
+            let resolved = try action.resolve()
+            let id = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                let id = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: id)
+                return id
+            }
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            #expect(try action.preflight(resolved, context) == .requiresMutation)
+            if resultKind != "missing" {
+                try insertReplyResultRow(path: path, rowid: 1_000_000, guid: "first-reply", text: body, base: base,
+                                         parentPart: resultKind.hasSuffix("wrong-part") ? "1" : "2")
+            }
+            if resultKind == "old-date" || resultKind == "future-date" {
+                let date: Int64 = resultKind == "old-date" ? 1 : Int64.max
+                try execReplySQL(path: path, "UPDATE message SET date=\(date) WHERE ROWID=1000000")
+            }
+            if resultKind == "duplicate" {
+                try insertReplyResultRow(path: path, rowid: 1_000_001, guid: "second-reply", text: body, base: base)
+            }
+            if resultKind == "concurrent-send" {
+                try insertReplyResultRow(path: path, rowid: 1_000_001, guid: "other", text: "other chat", base: base, chatRowid: 1)
+            }
+            if resultKind == "launcher-cancelled" {
+                cancelled.withLock { $0 = true }
+                return .cancelled
+            }
+            if resultKind == "deadline-expiry" {
+                Thread.sleep(forTimeInterval: Double(action.deadline.remainingNanoseconds) / 1e9 + 0.001)
+                #expect(action.deadline.expired)
+                return .timedOut
+            }
+            if resultKind.hasPrefix("lost-response") { return .childRefusedOrFailed("truncated-frame") }
+            if resultKind.hasPrefix("journal-") {
+                let ack = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack,
+                                         detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
+                #expect(try action.verify(resolved, ack, context) != nil)
+                if resultKind == "journal-reload" {
+                    try execReplySQL(path: path, "UPDATE message SET thread_originator_part='1' WHERE guid='first-reply'")
+                    return .childRefusedOrFailed("unsafe-state-file")
+                }
+                return .protocolViolation("journal-binding")
+            }
+            if resultKind.hasPrefix("post-return-") {
+                let frame = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .refused,
+                                           detail: "reply-post-return:reply-composer-ownership-drift")
+                return .childRefusedOrFailed(try #require(frame.detail))
+            }
+            return .childRefusedOrFailed(resultKind == "relationship-count" ? "target-drift-verification-relationship-count-changed" : "target-drift-verification")
+        }
+        let locate = dependencies.replyDatabaseLocation
+        dependencies.replyDatabaseLocation = { book in
+            if cancelled.value { readsAfterCancellation.withLock { $0 += 1 } }
+            return try locate(book)
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", body, "--test-mode"]).run(dependencies: dependencies, deadline: .millisecondsFromNow(resultKind == "deadline-expiry" ? 1_000 : 30_000))
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let diagnostic = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        let reason = resultKind.hasPrefix("post-return-") ? "reply-composer-ownership-drift"
+            : resultKind.hasPrefix("lost-response") ? "truncated-frame"
+            : resultKind == "launcher-cancelled" ? "was cancelled"
+            : resultKind == "deadline-expiry" ? "timed out" : resultKind == "journal-reload" ? "unsafe-state-file" : resultKind == "journal-failure" ? "journal-binding" : "target-drift-verification"
+        #expect(diagnostic.contains(reason))
+        #expect(readsAfterCancellation.value == 0)
+        let journal = try AppleAutomationJournal.withLockedJournal(root: fixture.homePath + "/messages-automation",
+            deadline: WorkerDeadline.millisecondsFromNow(5000).journalDeadline) { try $0.loadSnapshot() }
+        #expect(journal.pending?.phase == .uncertainAfterHandoff && journal.receipts.isEmpty)
+        #expect(diagnostic.contains("Do not resend"))
+        #expect(diagnostic.contains("Two local database samples showed one matching outgoing reply in the requested thread") == ["exact", "old-date", "future-date", "relationship-count", "concurrent-send", "post-return-focus", "lost-response"].contains(resultKind))
+        #expect(diagnostic.contains("Its current state was not rechecked") == resultKind.hasPrefix("journal-"))
+    }
+
+    @Test(arguments: ["drift", "wrong-part", "expiry"])
+    func parentPanelFailureChecksTheSavedThreadAfterWorkerACK(_ scenario: String) throws {
+        let moveToWrongPart = scenario == "wrong-part"
+        let fixture = try ChatFixture()
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let path = fixture.path, base = fixture.base
+        let body = "apple-cli-test parent verification"
+        let dispatches = LockedBox(0)
+        let checks = LockedBox(0)
+        let observedExpiry = LockedBox(false)
+        let readsAfterExpiry = LockedBox(0)
+        var dependencies = replyDependencies(fixture, allowedRecipients: ["+12125550100"], launchObservedWorker: { action in
+            let resolved = try action.resolve()
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            #expect(try action.preflight(resolved, context) == .requiresMutation)
+            let id = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                let id = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: id)
+                return id
+            }
+            dispatches.withLock { $0 += 1 }
+            try insertReplyResultRow(path: path, rowid: 1000, guid: "saved", text: body, base: base)
+            let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack,
+                                          detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
+            do {
+                _ = try action.verify(resolved, response, context)
+                Issue.record("Parent panel verification should throw")
+                return .verificationFailed
+            } catch { return .childRefusedOrFailed(String(describing: error)) }
+        }, verifyReplyCleanState: { _, _, deadline in
+            checks.withLock { $0 += 1 }
+            if scenario == "expiry" {
+                #expect(deadline.remainingNanoseconds <= 8_000_000_000)
+                Thread.sleep(forTimeInterval: min(8.01, Double(deadline.remainingNanoseconds) / 1e9 + 0.005))
+                observedExpiry.withLock { $0 = true }
+                return MessagesReplyComposerProbeDetail.verified
+            }
+            if moveToWrongPart {
+                try execReplySQL(path: path, "UPDATE message SET thread_originator_part = '1' WHERE ROWID = 1000")
+            }
+            throw MessagesReplyComposerAXError.replyComposerOriginalDraftDrift
+        })
+        let locate = dependencies.replyDatabaseLocation
+        dependencies.replyDatabaseLocation = { book in
+            if observedExpiry.value { readsAfterExpiry.withLock { $0 += 1 } }
+            return try locate(book)
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(Self.rootPart + ["--body", body, "--test-mode"]).run(dependencies: dependencies)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let advice = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        if scenario != "expiry" { #expect(advice.contains("reply-composer-original-draft-drift")) }
+        #expect(advice.contains("Do not resend"))
+        #expect(advice.contains("Two local database samples showed one matching outgoing reply") == (scenario == "drift"))
+        #expect(dispatches.value == 1 && checks.value == 1 && readsAfterExpiry.value == 0)
+        let journal = try AppleAutomationJournal.withLockedJournal(root: fixture.homePath + "/messages-automation",
+            deadline: WorkerDeadline.millisecondsFromNow(5000).journalDeadline) { try $0.loadSnapshot() }
+        #expect(journal.pending?.phase == .uncertainAfterHandoff && journal.receipts.isEmpty)
+    }
+
+    @Test(arguments: [false, true], ["target-drift-verification", "reply-post-return:reply-attachment-clipboard-drift",
+                                     "reply-post-chooser:reply-attachment-ownership-after-paste-retained-panel",
+                                     "reply-post-chooser:reply-attachment-ownership-after-paste-field-focus",
+                                     "reply-post-chooser:reply-attachment-ownership-after-paste-modal-present"])
+    func replySendReportsSavedFileAfterPanelFailureOnlyWhenBytesMatch(_ matchingBytes: Bool, _ failure: String) throws {
+        let fixture = try ChatFixture()
+        try fixture.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let input = try scratch.directory().appendingPathComponent("apple-cli-test-file.txt")
+        try Data("apple-cli-test content".utf8).write(to: input)
+        let home = fixture.homePath
+        let path = fixture.path
+        let base = fixture.base
+        let deps = replyDependencies(fixture, allowedRecipients: ["+12125550100"]) { action in
+            let resolved = try action.resolve()
+            let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: #require(resolved.command.payload))
+            let draft = try #require(request.attachmentDraft)
+            let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
+            #expect(try action.preflight(resolved, context) == .requiresMutation)
+            let saved = URL(fileURLWithPath: home).appendingPathComponent("Library/Messages/Attachments/zz/sent-reply.bin")
+            var bytes = try Data(contentsOf: URL(fileURLWithPath: draft.copyPath))
+            if !matchingBytes { bytes[bytes.startIndex] ^= 1 }
+            try bytes.write(to: saved)
+            try insertAttachmentReplyResultRow(path: path, rowid: 1_000_000, guid: "sent-file",
+                                               attachmentRowid: 900, attachmentGUID: "saved-file",
+                                               filename: "~/Library/Messages/Attachments/zz/sent-reply.bin",
+                                               totalBytes: draft.copySize, base: base)
+            let id = UUID()
+            let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .refused, detail: failure)
+            let frame = try JSONDecoder().decode(WorkerResponse.self, from: JSONEncoder().encode(response))
+            return .childRefusedOrFailed(try #require(frame.detail))
+        }
+        let result = try captureCommand {
+            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
+                                 "--file", input.path, "--test-mode"]).run(dependencies: deps)
+        }
+        #expect(result.exitCode == AppleExit.upstream)
+        let message = try #require(try errorPayload(from: result.stdout)["message"] as? String)
+        #expect(message.contains("Two local database samples showed one matching outgoing reply in the requested thread") == matchingBytes)
+        #expect(message.contains("Do not resend"))
+        #expect(!message.contains("The worker received the request but did not attempt to send the reply"))
+        if failure.hasPrefix("reply-post-return:") { #expect(message.contains("reply-attachment-clipboard-drift")) }
+    }
+
+    @Test func directReplyRequiresSpontaneousRestorationAndIndependentParentProof() throws {
         for detail in [MessagesReplySendACKDetail.alreadyRestoredVerified, MessagesReplySendACKDetail.retainedEmptyCancelledVerified] {
             let fx = try ChatFixture()
             try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
@@ -4086,6 +5860,10 @@ struct MessagesCommandDependencyTests {
                 try insertReplyResultRow(path: replyDBPath, rowid: 1_000_000, guid: "sent-reply", text: "apple-cli-test reply", base: replyBase)
                 let response = WorkerResponse(schemaVersion: 1, operationID: operationID, nonce: operationID,
                                               category: .ack, detail: detail)
+                if detail == MessagesReplySendACKDetail.retainedEmptyCancelledVerified {
+                    #expect(try action.verify(resolved, response, context) == nil)
+                    return .verificationFailed
+                }
                 let verification = try #require(try action.verify(resolved, response, context))
                 #expect(verification.contains("database reply correspondence"))
                 return .observedState(operationID: operationID, verification: verification)
@@ -4097,11 +5875,16 @@ struct MessagesCommandDependencyTests {
 
             let result = try captureCommand {
                 try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                     "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+                                     "--body", "apple-cli-test reply", "--test-mode"])
                     .run(dependencies: deps)
             }
-            #expect(result.exitCode == nil, Comment(rawValue: detail + result.stdout))
-            #expect(verified.value == true)
+            if detail == MessagesReplySendACKDetail.retainedEmptyCancelledVerified {
+                #expect(result.exitCode != nil)
+                #expect(!verified.value)
+            } else {
+                #expect(result.exitCode == nil, Comment(rawValue: detail + result.stdout))
+                #expect(verified.value)
+            }
         }
     }
 
@@ -4122,47 +5905,87 @@ struct MessagesCommandDependencyTests {
         }
         #expect(preview.exitCode == nil)
         let execution = try captureCommand {
-            try ReplySend.parse(flags + ["--experimental-ui-handoff"]).run(dependencies: deps)
+            try ReplySend.parse(flags).run(dependencies: deps)
         }
         #expect(execution.exitCode == AppleExit.upstream)
         let error = try errorPayload(from: execution.stdout)
         #expect((error["message"] as? String)?.contains(column) == true)
     }
 
-    @Test(arguments: ["failed", "pending", "malformed", "missing"], ["reply-selected", "reply-root"])
+    @Test(arguments: ["failed", "pending", "malformed", "missing", "wrong-service", "unexpected-attachment", "attachment-flag", "malformed-flag", "archive-null", "archive-file", "archive-text-mismatch", "unreadable-archive", "shadowed-alias", "fractional-roster", "target-file"], ["reply-selected", "reply-root"])
     func textReplyRequiresPersistedSendStatus(_ state: String, _ parent: String) throws {
         let fx = try ChatFixture()
         try fx.insertNestedReplyTarget()
         let path = fx.path
         let base = fx.base
-        let operationID = UUID()
         let handoffs = LockedBox(0)
-        let deps = replyDependencies(fx) { action in
+        let deps = replyDependencies(fx, launchObservedWorker: { action in
             let resolved = try action.resolve()
             let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
             #expect(try action.preflight(resolved, context) == .requiresMutation)
+            let operationID = try AppleAutomationJournal.withLockedJournal(root: action.stateRoot, deadline: action.deadline.journalDeadline) { lease in
+                let id = try lease.begin(resolved.journalRequest)
+                try lease.markUncertainAfterHandoff(operationID: id)
+                return id
+            }
             handoffs.withLock { $0 += 1 }
             try insertReplyResultRow(path: path, rowid: 1_000_000, guid: "outgoing", text: "apple-cli-test reply",
                                      base: base, parentGUID: parent)
             switch state {
+            case "target-file": break
             case "failed": try execReplySQL(path: path, "UPDATE message SET error=4 WHERE ROWID=1000000")
             case "pending": try execReplySQL(path: path, "UPDATE message SET is_sent=0 WHERE ROWID=1000000")
             case "malformed": try execReplySQL(path: path, "UPDATE message SET is_sent=X'31' WHERE ROWID=1000000")
+            case "archive-null": try execReplySQL(path: path, "UPDATE message SET attributedBody=NULL WHERE ROWID=1000000")
+            case "archive-file":
+                let body = "apple-cli-test reply"
+                let range = NSRange(location: 0, length: body.utf16.count)
+                let archive = commandNativeArchive(body, [(commandNativePartKey, NSNumber(value: 0), range),
+                                                         (commandNativeFileKey, "file-without-join", range)])
+                let hex = archive.map { String(format: "%02x", $0) }.joined()
+                try execReplySQL(path: path, "UPDATE message SET attributedBody=X'\(hex)', cache_has_attachments=0 WHERE ROWID=1000000")
+            case "archive-text-mismatch":
+                let body = "a different body"
+                let archive = commandNativeArchive(body, [(commandNativePartKey, NSNumber(value: 0), NSRange(location: 0, length: body.utf16.count))])
+                let hex = archive.map { String(format: "%02x", $0) }.joined()
+                try execReplySQL(path: path, "UPDATE message SET attributedBody=X'\(hex)' WHERE ROWID=1000000")
+            case "unreadable-archive":
+                try execReplySQL(path: path, "UPDATE message SET attributedBody=X'0001', cache_has_attachments=0 WHERE ROWID=1000000")
+            case "shadowed-alias":
+                try execReplySQL(path: path, """
+                    ALTER TABLE message ADD COLUMN _rowid_ INTEGER;
+                    UPDATE message SET _rowid_=1000000, cache_has_attachments=0 WHERE ROWID=70;
+                    UPDATE message SET _rowid_=70, cache_has_attachments=1 WHERE ROWID=1000000;
+                    """)
+            case "attachment-flag": try execReplySQL(path: path, "UPDATE message SET cache_has_attachments=1 WHERE ROWID=1000000")
+            case "fractional-roster": try execReplySQL(path: path, "INSERT INTO chat_handle_join(chat_id,handle_id) VALUES(3.5,1)")
+            case "wrong-service": try execReplySQL(path: path, "UPDATE message SET service='SMS' WHERE ROWID=1000000")
+            case "malformed-flag": try execReplySQL(path: path, "UPDATE message SET cache_has_attachments=X'30' WHERE ROWID=1000000")
+            case "unexpected-attachment": try execReplySQL(path: path, "INSERT INTO message_attachment_join VALUES(1000000,10)")
             default: try execReplySQL(path: path, "ALTER TABLE message DROP COLUMN is_sent")
             }
             let response = WorkerResponse(schemaVersion: 1, operationID: operationID, nonce: operationID,
                                           category: .ack, detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
-            if let proof = try action.verify(resolved, response, context) {
-                return .observedState(operationID: operationID, verification: proof)
-            }
-            return .verificationFailed
-        }
+            do {
+                if let proof = try action.verify(resolved, response, context) {
+                    return .observedState(operationID: operationID, verification: proof)
+                }
+                return .verificationFailed
+            } catch { return .childRefusedOrFailed(String(describing: error)) }
+        }, verifyReplyCleanState: { _, _, _ in
+            if state == "target-file" { try execReplySQL(path: path, "UPDATE message SET cache_has_attachments=1 WHERE ROWID=71") }
+            return "synthetic-clean"
+        })
         let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--body", "apple-cli-test reply",
-                                 "--experimental-ui-handoff", "--test-mode"]).run(dependencies: deps)
+            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "71", "--part-index", "2", "--body", "apple-cli-test reply",
+                                 "--test-mode"]).run(dependencies: deps)
         }
         #expect(handoffs.value == 1)
         #expect(result.exitCode == AppleExit.upstream)
+        #expect(!result.stdout.contains("one matching outgoing reply"))
+        let journal = try AppleAutomationJournal.withLockedJournal(root: fx.homePath + "/messages-automation",
+            deadline: WorkerDeadline.millisecondsFromNow(5000).journalDeadline) { try $0.loadSnapshot() }
+        #expect(journal.pending != nil && journal.receipts.isEmpty)
     }
 
     @Test(arguments: [false, true])
@@ -4197,19 +6020,32 @@ struct MessagesCommandDependencyTests {
         })
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+                                 "--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == AppleExit.upstream)
         #expect(!result.stdout.contains("sent_message_guid"))
     }
 
-    @Test(arguments: [false, true], ["shared", "shared-during-clean", "malformed-link", "duplicate-guid", "replaced-guid", "unrelated",
+    @Test(arguments: [false, true].flatMap { file in
+        let changes = ["shared", "shared-during-clean", "shared-parent", "shared-parent-during-clean", "malformed-link", "duplicate-guid", "blob-guid", "replaced-guid", "unrelated",
                                      "send-failed", "reparented", "payload-changed", "new-matching-row",
-                                     "equivalent-identifier", "rebound-row"])
+                                     "equivalent-identifier", "rebound-row", "stored-body-le", "stored-body-be",
+                                     "stored-parent-le", "stored-parent-be", "selected-blob", "selected-blob-during-clean",
+                                     "selected-text-le", "selected-text-be", "selected-null", "literal-le", "literal-be"]
+        return (changes + [file ? "archive-wrong-file" : "archive-removed"]).map { (file, $0) }
+    })
     func replyReceiptRequiresStableEvidence(file: Bool, change: String) throws {
-        let fx = try ChatFixture()
-        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
+        let encoding: ChatFixture.UTF16Encoding? = switch change {
+        case "stored-body-le", "stored-parent-le", "selected-text-le", "literal-le": .littleEndian
+        case "stored-body-be", "stored-parent-be", "selected-text-be", "literal-be": .bigEndian
+        default: nil
+        }
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        let literal = change.hasPrefix("selected-text") || change.hasPrefix("literal")
+        let targetText = literal ? "apple-cli-test target�" : "apple-cli-test target"
+        try fx.insertReplyTarget(rowid: 70, guid: "reply-target", text: targetText)
+        if change == "selected-null" { try fx.exec("UPDATE message SET text=NULL WHERE ROWID=70") }
         let resultGUID = change == "equivalent-identifier" && !file ? "sent-é" : "sent-reply"
         let fileGUID = change == "equivalent-identifier" ? "file-é" : "sent-file"
         let path = fx.path
@@ -4220,6 +6056,7 @@ struct MessagesCommandDependencyTests {
         let input = try scratch.directory().appendingPathComponent("apple-cli-test-receipt.txt")
         if file { try bytes.write(to: input) }
         let cleaned = LockedBox(false)
+        let invalidStoredText = LockedBox(false)
         let handoffs = LockedBox(0)
         let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"], launchObservedWorker: { action in
             let resolved = try action.resolve()
@@ -4235,17 +6072,41 @@ struct MessagesCommandDependencyTests {
             } else {
                 try insertReplyResultRow(path: path, rowid: 1000, guid: resultGUID, text: "apple-cli-test reply", base: base)
             }
+            if change == "selected-blob" {
+                try execReplySQL(path: path, "UPDATE message SET text=CAST(text AS BLOB) WHERE ROWID=70")
+            }
+            if change == "shared-parent" {
+                try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES (1, 70)")
+            }
             if change == "shared" {
                 try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES (1, 1000)")
             }
             let op = UUID()
             let response = WorkerResponse(schemaVersion: 1, operationID: op, nonce: op, category: .ack,
                                           detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
-            guard let verification = try action.verify(resolved, response, context) else { return .verificationFailed }
-            return .observedState(operationID: op, verification: verification)
+            do {
+                guard let verification = try action.verify(resolved, response, context) else { return .verificationFailed }
+                return .observedState(operationID: op, verification: verification)
+            } catch SQLiteReadTransaction.Failure.invalidText where encoding != nil {
+                invalidStoredText.withLock { $0 = true }
+                return .childRefusedOrFailed("invalid stored text")
+            } catch let error as AppleError where change.hasPrefix("shared-parent") || change.hasPrefix("selected-blob") {
+                #expect(error.type == AppleErrorType.validation)
+                // Match the production launcher's handling after handoff.
+                return .childRefusedOrFailed(String(describing: error))
+            }
         }, verifyReplyCleanState: { _, _, _ in
             cleaned.withLock { $0 = true }
             switch change {
+            case "archive-wrong-file":
+                let marker = "\u{fffc}"
+                let range = NSRange(location: 0, length: 1)
+                let archive = commandNativeArchive(marker, [(commandNativePartKey, NSNumber(value: 0), range),
+                                                            (commandNativeFileKey, "other-file", range)])
+                try execReplySQL(path: path, "UPDATE message SET text='\(marker)' WHERE ROWID=1000")
+                try replaceReplyAttributedBody(path: path, rowid: 1000, body: archive)
+            case "archive-removed":
+                try execReplySQL(path: path, "UPDATE message SET attributedBody=NULL WHERE ROWID=1000")
             case "send-failed":
                 try execReplySQL(path: path, "UPDATE message SET error=1 WHERE ROWID=1000")
             case "reparented":
@@ -4276,6 +6137,18 @@ struct MessagesCommandDependencyTests {
                     UPDATE chat_message_join SET message_id=1001 WHERE message_id=1000;
                     UPDATE message_attachment_join SET message_id=1001 WHERE message_id=1000;
                     """)
+            case "stored-body-le", "stored-body-be", "stored-parent-le", "stored-parent-be":
+                let column = change.hasPrefix("stored-body") ? "text" : "thread_originator_guid"
+                let bytes = encoding == .littleEndian ? "00D8" : "D800"
+                try execReplySQL(path: path, "UPDATE message SET \(column)=CAST(X'\(bytes)' AS TEXT) WHERE ROWID=1000")
+            case "selected-blob-during-clean":
+                try execReplySQL(path: path, "UPDATE message SET text=CAST(text AS BLOB) WHERE ROWID=70")
+            case "selected-text-le", "selected-text-be":
+                // Preserve the valid prefix and replace only the literal U+FFFD with an unpaired surrogate.
+                let suffix = encoding == .littleEndian ? "00D8" : "D800"
+                try execReplySQL(path: path, "UPDATE message SET text=CAST(CAST('apple-cli-test target' AS BLOB) || X'\(suffix)' AS TEXT) WHERE ROWID=70")
+            case "shared-parent-during-clean":
+                try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES (1, 70)")
             case "shared-during-clean":
                 try execReplySQL(path: path, "INSERT INTO chat_message_join VALUES (1, 1000)")
             case "malformed-link":
@@ -4283,6 +6156,8 @@ struct MessagesCommandDependencyTests {
             case "duplicate-guid", "unrelated":
                 try insertReplyResultRow(path: path, rowid: 1001, guid: change == "duplicate-guid" ? "sent-reply" : "other",
                                          text: "apple-cli-test other chat", base: base, chatRowid: 1)
+            case "blob-guid":
+                try execReplySQL(path: path, "INSERT INTO message(ROWID,guid) SELECT 1001, CAST(guid AS BLOB) FROM message WHERE ROWID=1000")
             case "replaced-guid":
                 try execReplySQL(path: path, "UPDATE message SET guid='replaced' WHERE ROWID=1000")
             default: break
@@ -4290,11 +6165,12 @@ struct MessagesCommandDependencyTests {
             return MessagesReplyComposerProbeDetail.verified
         })
         let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                    "--experimental-ui-handoff", "--test-mode"] + (file ? ["--file", input.path] : ["--body", "apple-cli-test reply"])
+                    "--test-mode"] + (file ? ["--file", input.path] : ["--body", "apple-cli-test reply"])
         let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(handoffs.value == 1)
-        #expect(cleaned.value == (change != "shared"))
-        if change == "unrelated" {
+        #expect(invalidStoredText.value == (encoding != nil && !change.hasPrefix("literal")))
+        #expect(cleaned.value == (change != "shared" && change != "shared-parent" && change != "selected-blob"))
+        if change == "selected-null" || change.hasPrefix("literal") {
             #expect(result.exitCode == nil)
             #expect(try payload(from: result.stdout)["sent_message_guid"] as? String == "sent-reply")
         } else {
@@ -4323,7 +6199,7 @@ struct MessagesCommandDependencyTests {
 
         let result = try captureCommand {
             try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode"])
+                                 "--body", "apple-cli-test reply", "--test-mode"])
                 .run(dependencies: deps)
         }
         #expect(result.exitCode == nil, Comment(rawValue: result.stdout))
@@ -4336,20 +6212,8 @@ struct MessagesCommandDependencyTests {
         #expect(output["parent_native_part"] as? Int == 2)
     }
 
-    @Test func replySendExecuteRequiresExplicitExperimentalUIHandoff() throws {
-        let fx = try ChatFixture()
-        try fx.insertReplyTarget(rowid: 70, guid: "reply-target")
-        let deps = replyDependencies(fx, allowedRecipients: ["+12125550100"])
-
-        let result = try captureCommand {
-            try ReplySend.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                                 "--body", "apple-cli-test reply", "--test-mode"])
-                .run(dependencies: deps)
-        }
-
-        #expect(result.exitCode == AppleExit.usage)
-        let error = try errorPayload(from: result.stdout)
-        #expect(error["type"] as? String == AppleErrorType.validation)
+    @Test func replySendHelpHasNoExperimentalHandoffFlag() {
+        #expect(!ReplySend.helpMessage().contains("--experimental-ui-handoff"))
     }
 
     @Test(arguments: [
@@ -4373,7 +6237,7 @@ struct MessagesCommandDependencyTests {
         for input in [["--body", "apple-cli-test reply"], ["--file", file.path]] {
             for mode in ["--dry-run", "--execute"] {
                 let result = try captureCommand {
-                    try ReplySend.parse(target + input + [mode, "--experimental-ui-handoff"])
+                    try ReplySend.parse(target + input + [mode])
                         .run(dependencies: deps)
                 }
                 #expect(result.exitCode == AppleExit.permissionDenied)
@@ -4394,7 +6258,7 @@ struct MessagesCommandDependencyTests {
             return .verificationFailed
         }
         let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                    "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--test-mode",
+                    "--body", "apple-cli-test reply", "--test-mode",
                     execute ? "--execute" : "--dry-run"]
         let result = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(result.exitCode == AppleExit.permissionDenied)
@@ -4411,7 +6275,9 @@ struct MessagesCommandDependencyTests {
             let request = try JSONDecoder().decode(MessagesReplySendRequest.self, from: #require(resolved.command.payload))
             let validator = MessagesReplyWorkerTarget(databasePath: path)
             try validator.validate(request, deadline: action.deadline)
-            let text = "ordinary target"
+            // Change the label only. Both prefixes occupy 14 UTF-16 units, so
+            // the selected part retains its original range in the ordinary run.
+            let text = "ordinary-label target"
             let archive = commandNativeArchive(text, [
                 (commandNativePartKey, NSNumber(value: 2), commandReactionRange(text, "target")),
             ])
@@ -4427,7 +6293,7 @@ struct MessagesCommandDependencyTests {
             return .verificationFailed
         }
         var args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
-                    "--body", "apple-cli-test reply", "--experimental-ui-handoff", "--execute"]
+                    "--body", "apple-cli-test reply", "--execute"]
         if sandbox { args.append("--test-mode") }
         _ = try captureCommand { try ReplySend.parse(args).run(dependencies: deps) }
         #expect(checked.value)
@@ -6065,6 +7931,9 @@ private func insertReplyResultRow(path: String, rowid: Int64, guid: String, text
         VALUES (\(rowid),'\(guid)','\(text)',\(isFromMe),1,'iMessage',\(base + rowid),0,'\(parentGUID)','\(parentPart)');
         INSERT INTO chat_message_join VALUES (\(chatRowid),\(rowid));
         """)
+    let range = NSRange(location: 0, length: text.utf16.count)
+    let archive = commandNativeArchive(text, [(commandNativePartKey, NSNumber(value: 0), range)])
+    try replaceReplyAttributedBody(path: path, rowid: rowid, body: archive)
 }
 
 private func insertAttachmentReplyResultRow(path: String, rowid: Int64, guid: String,
@@ -6080,6 +7949,10 @@ private func insertAttachmentReplyResultRow(path: String, rowid: Int64, guid: St
         VALUES (\(attachmentRowid),'\(attachmentGUID)','\(filename)','application/octet-stream','public.data','reply.bin',\(totalBytes),0,0);
         INSERT INTO message_attachment_join VALUES (\(rowid),\(attachmentRowid));
         """)
+    let range = NSRange(location: 0, length: 1)
+    let archive = commandNativeArchive("\u{fffc}", [(commandNativePartKey, NSNumber(value: 0), range),
+                                                  (commandNativeFileKey, attachmentGUID, range)])
+    try replaceReplyAttributedBody(path: path, rowid: rowid, body: archive)
 }
 
 private func execReplySQL(path: String, _ sql: String) throws {
@@ -6087,6 +7960,14 @@ private func execReplySQL(path: String, _ sql: String) throws {
     guard sqlite3_open(path, &db) == SQLITE_OK, let db else { throw SQLiteFixtureError.open }
     defer { sqlite3_close(db) }
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw SQLiteFixtureError.exec }
+}
+
+private func editNestedReplyFixtureRoot(path: String) throws {
+    let text = "apple-cli-test edited"
+    let archive = commandNativeArchive(text, [(commandNativePartKey, NSNumber(value: 2),
+        NSRange(location: 0, length: text.utf16.count))])
+    try replaceReplyAttributedBody(path: path, rowid: 70, body: archive)
+    try execReplySQL(path: path, "UPDATE message SET text='apple-cli-test edited' WHERE ROWID=70")
 }
 
 private func replaceReplyAttributedBody(path: String, rowid: Int64, body: Data) throws {
@@ -6197,4 +8078,22 @@ private final class LockedBox<T>: @unchecked Sendable {
 private enum SQLiteFixtureError: Error {
     case open
     case exec
+}
+
+
+/// Fail the first pipe allocation after prepare, while the fixture journal is unreadable.
+private struct FailedReplySetupIO: ScriptProcessIO {
+    let disruptJournal: @Sendable () throws -> Void
+    private let base = DarwinScriptProcessIO()
+    init(_ disruptJournal: @escaping @Sendable () throws -> Void) { self.disruptJournal = disruptJournal }
+    func pipe() throws -> (read: Int32, write: Int32) { try disruptJournal(); throw CocoaError(.fileWriteUnknown) }
+    func nullInput() throws -> Int32 { try base.nullInput() }
+    func capture(in directory: URL) throws -> Int32 { try base.capture(in: directory) }
+    func read(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer) throws -> Int { try base.read(fd, into: buffer) }
+    func write(_ fd: Int32, from buffer: UnsafeRawBufferPointer) throws -> Int { try base.write(fd, from: buffer) }
+    func captureSize(_ fd: Int32) throws -> off_t { try base.captureSize(fd) }
+    func captureSnapshot(_ fd: Int32, maximumBytes: Int?, configuredLimit: Int?) throws -> Data {
+        try base.captureSnapshot(fd, maximumBytes: maximumBytes, configuredLimit: configuredLimit)
+    }
+    func close(_ fd: Int32) throws { try base.close(fd) }
 }

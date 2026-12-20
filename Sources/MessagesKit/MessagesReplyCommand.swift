@@ -5,7 +5,8 @@ import Foundation
 struct Reply: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "reply",
-        abstract: "Read a specific message thread or send a reply.",
+        abstract: "Read or send exact threaded replies in Messages.",
+        discussion: "To select a group conversation, use messages resolve-group. Read with the saved chat GUID, root message GUID and native part. Before a live group write, verify that exact thread in Messages. The group check compares two visible bubble texts with a stored root and existing reply. Messages may hide their GUIDs. Stop on ambiguity or a missing witness. Supply --witness-reply-guid and the full saved --expected-handle roster to execute that check.",
         subcommands: [ReplyRead.self, ReplySend.self]
     )
     @OptionGroup var global: GlobalOptions
@@ -17,22 +18,37 @@ struct Reply: ParsableCommand {
 }
 
 struct ReplySend: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "send",
-                                                    abstract: "Send a direct reply or preview a group reply to an exact message.")
+    static let configuration = CommandConfiguration(
+        commandName: "send",
+        abstract: "Send text or one file to an exact thread in a direct or group iMessage chat.",
+        discussion: """
+        Eligible replies send by default. Use --dry-run to preview. Select the exact chat, message and part. A witness is a reply to that root and part. For witnessed DMs and groups supply chat and root GUIDs, part index, --witness-reply-guid and --expected-handle for each participant. A witness identifies a DM thread even if selection clears. Use messages resolve-group to recheck group GUID and roster.
+
+        Test mode supports direct replies only. Live group replies require a witness. Root and witness texts must each contain 12–4096 UTF-8 bytes. Neither may contain all the other's bytes in order, even with gaps. Matching assumes Messages preserves text order. Competing matches block execution.
+
+        Leave Messages and the chooser untouched until the command returns. Typing can overwrite drafts or change sent text. An attachment added during final focus checks can accompany text. Switching chats at Return can send another draft. Inspect unsent text after insertion errors.
+
+        File replies require macOS 27.2.1 (build 26B131), Messages 1491.200.101.1.4 and an empty clipboard. The CLI never writes to the clipboard. Late copies may go undetected. The CLI checks the staged file and invokes Send Message at most once. Late input can redirect a reply or add a caption. If Messages hides filenames, only saved bytes can reveal substitution. Database drift or outgoing rows above the pre-chooser maximum block Send. Older edits, late commits or delayed sends can still cause duplicates.
+
+        Success requires worker acknowledgment, independent empty composer verification, two matching reads of thread, part and payload, and a durable receipt. Files must match size and SHA-256. Competing sends block receipts. Native file acknowledgment remains unverified.
+
+        Exit 69 can mean refusal or a saved reply without a receipt. A match cannot prove which invocation sent it. Never resend on uncertainty. Inspect the panel, messages reply read and messages automation status. Recovery preview changes nothing. Execution clears the pending operation but leaves private copies. Preserve them. Retained DM panels stay open with cleanup unverified. Closing an empty group panel after submission can discard a new draft.
+        """
+    )
     @OptionGroup var global: GlobalOptions
     @Option(name: .long, help: "Local conversation ROWID from chat.ROWID.") var chatRowid: Int64?
     @Option(name: .long, help: "Conversation GUID from chat.guid.") var chatGuid: String?
     @Option(name: .long, help: "Local message ROWID from message.ROWID.") var messageRowid: Int64?
-    @Option(name: .long, help: "Message GUID from message.guid.") var messageGuid: String?
-    @Option(name: .long, help: "Native Messages part index to reply to.") var partIndex: Int?
+    @Option(name: .long, help: "Saved message GUID. For a witnessed reply, select the thread root.") var messageGuid: String?
+    @Option(name: .long, help: "Native Messages part index. Required to send a reply.") var partIndex: Int?
+    @Option(help: "Stored GUID of an existing child reply in the selected root thread. For witnessed replies, pass the root with --message-guid and its part with --part-index.") var witnessReplyGuid: String?
+    @Option(help: "Saved participant phone or email. Repeat for every participant in a witnessed thread.") var expectedHandle: [String] = []
     @Option(name: .customLong("body"), help: "Reply text. Must be nonempty and no more than 2048 UTF-8 bytes. Mutually exclusive with --file.") var text: String?
-    @Option(name: .customLong("file"), help: "Single attachment file to send as the reply. Mutually exclusive with --body.") var file: String?
-    @Flag(name: .customLong("experimental-ui-handoff"), help: "Allow the bounded Messages UI handoff required to send the reply.")
-    var experimentalUIHandoff = false
+    @Option(name: .customLong("file"), help: "One attachment to send to the selected thread. Sending requires an empty clipboard. Mutually exclusive with --body.") var file: String?
 
     func run() throws { try run(dependencies: .live) }
-    func run(dependencies: MessagesCommandDependencies) throws {
-        try runReplySend(global: global, dependencies: dependencies, options: self)
+    func run(dependencies: MessagesCommandDependencies, deadline: WorkerDeadline = .millisecondsFromNow(30_000)) throws {
+        try runReplySend(global: global, dependencies: dependencies, options: self, actionDeadline: deadline)
     }
 }
 
@@ -48,6 +64,7 @@ private struct ReplyResolvedTarget {
     let workerCommand: WorkerCommand?
     let binding: WorkerObservedTargetBinding?
     let relationshipDigest: String?
+    let threadWitness: ReplyThreadWitness?
 }
 
 private struct ReplyPreview: Encodable {
@@ -138,6 +155,7 @@ private struct ReplyThreadRelationshipBinding: Encodable {
     let originator_native_part: Int?
     let root: ReplyThreadRootOutput
     let root_part_guid: String?
+    let root_part: ChatDB.NestedReplyRootPart
 }
 
 private func replyThreadRootOutput(_ target: ChatDB.ExactReplyTarget) -> ReplyThreadRootOutput {
@@ -148,6 +166,7 @@ private func replyThreadRootOutput(_ target: ChatDB.ExactReplyTarget) -> ReplyTh
 
 func replyRelationshipDigest(_ target: ChatDB.ExactReplyTarget) throws -> String? {
     guard target.message_rowid != target.thread_root.message_rowid else { return nil }
+    guard let rootPart = target.thread_root.nestedPart else { throw ReplyTargetDrift() }
     let evidence = ReplyThreadRelationshipBinding(
         selected_rowid: target.message_rowid, selected_guid: target.message_guid,
         selected_native_part: target.native_part, selected_part_guid: target.part_guid,
@@ -155,7 +174,7 @@ func replyRelationshipDigest(_ target: ChatDB.ExactReplyTarget) throws -> String
         originator_guid: target.thread_originator.message_guid,
         originator_raw_part: target.thread_originator.raw_part,
         originator_native_part: target.thread_originator.native_part,
-        root: replyThreadRootOutput(target), root_part_guid: target.thread_root.part_guid)
+        root: replyThreadRootOutput(target), root_part_guid: target.thread_root.part_guid, root_part: rootPart)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(evidence)
@@ -172,6 +191,10 @@ private struct ReplyObservedVerification {
 
 private final class ReplyObservation: @unchecked Sendable {
     private let lock = NSLock()
+    private var stoppedBeforeDispatch = false
+    private var parentVerificationFailed = false
+    private var postACKDeadline: WorkerDeadline?
+    private var undispatchedCleanupFailure: String?
     private var resolvedTarget: ReplyResolvedTarget?
     private var preflightEvidence: (cleanState: MessagesReplyCleanStateToken, highwater: Int64)?
     private var observedVerification: ReplyObservedVerification?
@@ -201,11 +224,48 @@ private final class ReplyObservation: @unchecked Sendable {
         }
     }
 
+    func verifyAfterWorkerACK(deadline: WorkerDeadline, _ verify: () throws -> String?) rethrows -> String? {
+        lock.withLock { postACKDeadline = deadline }
+        do { return try verify() }
+        catch {
+            lock.withLock { parentVerificationFailed = true }
+            throw error
+        }
+    }
+
+    func diagnosticDeadline(action: WorkerDeadline) -> WorkerDeadline {
+        lock.withLock { (postACKDeadline ?? action).capped(millisecondsFromNow: 3_000) }
+    }
+
+    func hasParentVerificationEvidence() -> Bool {
+        lock.withLock { parentVerificationFailed || observedVerification != nil }
+    }
+
     func recordObserved(_ verification: ReplyObservedVerification) {
         lock.withLock { observedVerification = verification }
     }
 
     func target() -> ReplyResolvedTarget? { lock.withLock { resolvedTarget } }
+    func recordStoppedBeforeDispatch() {
+        lock.withLock { stoppedBeforeDispatch = true }
+    }
+
+    func dispatchWasRuledOut() -> Bool {
+        lock.withLock { stoppedBeforeDispatch || preflightEvidence == nil }
+    }
+
+    func cleanupUndispatchedCopy(_ draft: MessagesReplyAttachmentDraftEvidence?, deadline: WorkerDeadline) {
+        guard let draft else { return }
+        do { try cleanupReplyAttachmentDraftIfPresent(draft, deadline: deadline) }
+        catch { lock.withLock { undispatchedCleanupFailure = draft.directoryPath } }
+    }
+
+    func reportingCleanupFailure(_ error: Error, reason: String? = nil) -> Error {
+        guard let directory = lock.withLock({ undispatchedCleanupFailure }) else { return error }
+        let cause = reason ?? String(describing: error)
+        return AppleError.upstream("\(cause). No request reached the reply worker. Private copy cleanup was incomplete. Inspect the staging directory: \(directory)")
+    }
+
     func hasStartingCleanState() -> Bool { lock.withLock { preflightEvidence != nil } }
     func observed() -> ReplyObservedVerification? { lock.withLock { observedVerification } }
 }
@@ -215,15 +275,19 @@ private struct ReplyAccessibilityDenied: Error, CustomStringConvertible {
     let description = "accessibility-not-trusted: enable Accessibility for apple or the host app shown by macOS in System Settings > Privacy & Security > Accessibility, then retry"
 }
 
+extension WorkerDeadline {
+    var replyDatabaseSampleDeadline: WorkerDeadline { capped(millisecondsFromNow: 5_000) }
+}
+
 extension MessagesCommandDependencies {
     func withReplyDatabase<T>(book: AddressBook, deadline: WorkerDeadline,
                               isCancelled: @escaping () -> Bool = { false },
                               _ body: (inout ChatDB) throws -> T) throws -> T {
         guard !isCancelled() else { throw WorkerProtocolError.cancelled }
         let location = try replyDatabaseLocation(book)
-        let remaining = deadline.remainingNanoseconds
+        let remaining = deadline.replyDatabaseSampleDeadline.remainingNanoseconds
         guard remaining > 0 else { throw WorkerProtocolError.deadlineExpired }
-        let limits = SQLiteReadTransaction.Limits(timeout: min(5, Double(remaining) / 1_000_000_000),
+        let limits = SQLiteReadTransaction.Limits(timeout: Double(remaining) / 1_000_000_000,
                                                   rows: 16_384, bytes: 64 << 20, valueBytes: 16 << 20)
         do {
             return try SQLiteReader.withBoundedReadTransaction(path: location.path, limits: limits,
@@ -239,122 +303,190 @@ extension MessagesCommandDependencies {
     }
 }
 
-private func runReplySend(global: GlobalOptions, dependencies: MessagesCommandDependencies, options: ReplySend) throws {
+private func runReplySend(global: GlobalOptions, dependencies: MessagesCommandDependencies, options: ReplySend, actionDeadline: WorkerDeadline) throws {
     try runGuarded(tool: tool) {
-        let input = try resolveReplyInput(text: options.text, file: options.file, home: FileManager.default.homeDirectoryForCurrentUser.path)
+        func checkBudget() throws {
+            guard !Task.isCancelled else { throw WorkerProtocolError.cancelled }
+            guard !actionDeadline.expired else { throw WorkerProtocolError.deadlineExpired }
+        }
+        try checkBudget()
         let gate = try dependencies.resolveGate(global)
+        if gate.willExecute && options.partIndex == nil {
+            throw AppleError.validation("Sending a reply requires an explicit --part-index. Preview the target with --dry-run.")
+        }
+        try checkBudget()
+        let input = try resolveReplyInput(text: options.text, file: options.file,
+                                          home: FileManager.default.homeDirectoryForCurrentUser.path,
+                                          executing: gate.willExecute)
+        try checkBudget()
         let book = dependencies.loadAddressBook()
         let sandboxPrefix = gate.sandboxActive ? gate.sandboxPrefix : nil
-        let previewTarget = try dependencies.withReplyDatabase(book: book, deadline: .millisecondsFromNow(5_000)) { db in
-            try resolveReplyTarget(db: &db, options: options, input: input, attachmentDraft: nil, highwater: nil,
-                                   sandboxPrefix: sandboxPrefix, allowingGroupPreview: !gate.willExecute && !gate.sandboxActive)
+        try checkBudget()
+        let previewTarget = try dependencies.withReplyDatabase(book: book, deadline: actionDeadline.capped(millisecondsFromNow: 5_000), isCancelled: { Task.isCancelled }) { db in
+            if gate.willExecute && input.text == nil { try db.requireExactReplySendSchema(includesFile: true) }
+            return try resolveReplyTarget(db: &db, options: options, input: input, attachmentDraft: nil, highwater: nil,
+                                          sandboxPrefix: sandboxPrefix, allowingGroupTarget: !gate.sandboxActive && (!gate.willExecute || options.witnessReplyGuid != nil),
+                                          requiringDirectIMessage: gate.willExecute)
         }
         try validateReplySandbox(target: previewTarget, gate: gate)
 
         guard gate.willExecute else {
-            let data = ReplyPreview(action: "messages-reply-send", experimental: true, executed: false, dry_run: true,
+            let data = ReplyPreview(action: "messages-reply-send", experimental: false, executed: false, dry_run: true,
                                     target: outputTarget(previewTarget), text: input.text, text_utf8_bytes: input.text?.utf8.count,
                                     attachment: input.attachmentPreview,
-                                    note: previewTarget.target.isGroup ? "Group reply target resolved. Group sending is unavailable."
-                                        : "Dry run - no UI worker launched and no automation journal state created.")
+                                    note: previewTarget.target.isGroup ? "Group preview only. This resolves the database target without establishing send eligibility. Use messages resolve-group to recheck the saved GUID and roster. Sending requires a verified native thread match."
+                                        : "Dry run - direct reply target resolved. Send eligibility remains unverified. No UI worker launched and no automation journal state created.")
             try emitWrite(global, data, sandboxActive: gate.sandboxActive) {
                 if previewTarget.target.isGroup {
-                    return "[dry-run] resolved group reply to message \(previewTarget.target.message_rowid). Group sending is unavailable."
+                    return "[dry-run] resolved group reply to message \(previewTarget.target.message_rowid). Send eligibility remains unverified. A live group reply requires a verified thread witness and the saved roster."
                 }
-                return "[dry-run] would send Messages reply to message \(previewTarget.target.message_rowid)"
+                return "[dry-run] resolved direct reply target for message \(previewTarget.target.message_rowid). Send eligibility remains unverified."
             }
             return
         }
-        guard options.experimentalUIHandoff else {
-            throw AppleError.validation("pass --experimental-ui-handoff to execute Messages reply send")
-        }
 
+        try checkBudget()
+        if input.text == nil {
+            do { try dependencies.requireReplyFileBuild() }
+            catch {
+                throw AppleError.upstream("reply-attachment-chooser-build-unverified: file replies require a verified macOS and Messages build. No request reached the reply worker.")
+            }
+            // Avoid staging a private copy when the clipboard already rules out a file reply.
+            // The worker still checks independently at each native handoff.
+            try checkBudget()
+            do { try dependencies.requireEmptyReplyClipboard(actionDeadline) }
+            catch {
+                try checkBudget()
+                throw AppleError.upstream("The CLI could not confirm an empty clipboard before staging. It left the clipboard untouched and did not dispatch a reply.")
+            }
+        }
+        try checkBudget()
         let stateRoot = dependencies.messagesAutomationStateRoot()
         let observation = ReplyObservation()
         func cleanupBeforeCompletedPreflight() {
             guard !observation.hasStartingCleanState() else { return }
-            try? cleanupReplyAttachmentDraftIfPresent(observation.target()?.attachmentDraft)
+            observation.cleanupUndispatchedCopy(observation.target()?.attachmentDraft, deadline: actionDeadline)
         }
-        let actionDeadline = WorkerDeadline.millisecondsFromNow(30_000)
         let outcome: WorkerObservedOutcome
         do {
             outcome = try dependencies.launchObservedWorker(WorkerObservedAction(
-            stateRoot: stateRoot,
-            deadline: actionDeadline,
-            resolve: {
-                let attachmentDraft = try input.prepareAttachmentDraftIfNeeded(stateRoot: stateRoot, deadline: .millisecondsFromNow(10_000))
-                do {
-                    let resolved = try dependencies.withReplyDatabase(book: book, deadline: actionDeadline) { db in
-                        let highwater = try db.exactReplyHighwater(chatRowid: previewTarget.target.chat_rowid)
-                        return try resolveReplyTarget(db: &db, options: options, input: input, attachmentDraft: attachmentDraft,
-                                                      highwater: highwater, sandboxPrefix: sandboxPrefix)
+                stateRoot: stateRoot,
+                deadline: actionDeadline,
+                isCancelled: { Task.isCancelled },
+                stoppedBeforeDispatch: {
+                    observation.recordStoppedBeforeDispatch()
+                    observation.cleanupUndispatchedCopy(observation.target()?.attachmentDraft, deadline: actionDeadline)
+                },
+                resolve: {
+                    let attachmentDraft = try input.prepareAttachmentDraftIfNeeded(stateRoot: stateRoot, deadline: actionDeadline)
+                    do {
+                        let resolved = try dependencies.withReplyDatabase(book: book, deadline: actionDeadline, isCancelled: { Task.isCancelled }) { db in
+                            let highwater = try db.exactReplyHighwater(chatRowid: previewTarget.target.chat_rowid, includesFile: input.text == nil)
+                            return try resolveReplyTarget(db: &db, options: options, input: input, attachmentDraft: attachmentDraft,
+                                                          highwater: highwater, sandboxPrefix: sandboxPrefix, allowingGroupTarget: previewTarget.target.isGroup)
+                        }
+                        guard sameReplyTargetIdentity(resolved, previewTarget) else { throw ReplyTargetDrift() }
+                        try validateReplySandbox(target: resolved, gate: gate)
+                        guard let binding = resolved.binding, let workerCommand = resolved.workerCommand else { throw WorkerProtocolError.malformedFrame }
+                        observation.recordResolved(resolved)
+                        return try WorkerResolvedAction(target: binding) { _ in workerCommand }
+                    } catch {
+                        observation.cleanupUndispatchedCopy(attachmentDraft, deadline: actionDeadline)
+                        throw error
                     }
-                    guard sameReplyTargetIdentity(resolved, previewTarget) else { throw ReplyTargetDrift() }
-                    try validateReplySandbox(target: resolved, gate: gate)
-                    guard let binding = resolved.binding, let workerCommand = resolved.workerCommand else { throw WorkerProtocolError.malformedFrame }
-                    observation.recordResolved(resolved)
-                    return try WorkerResolvedAction(target: binding) { _ in workerCommand }
-                } catch {
-                    try? cleanupReplyAttachmentDraftIfPresent(attachmentDraft)
-                    throw error
+                },
+                preflight: { resolved, context in
+                    let original = try observation.resolved(matching: resolved.command)
+                    let current = try dependencies.withReplyDatabase(book: book, deadline: context.deadline,
+                                                                     isCancelled: { context.isCancelled }) { db in
+                        try loadBoundReplyTarget(db: &db, expected: original, input: input, highwater: original.highwater)
+                    }
+                    guard let fresh = current else {
+                        throw ReplyTargetDrift()
+                    }
+                    try validateReplySandbox(target: fresh, gate: gate)
+                    try requireReplyAccessibility(dependencies.accessibilityDiagnostic())
+                    guard let payload = original.payload else { throw WorkerProtocolError.malformedFrame }
+                    let clean = try dependencies.captureReplyCleanState(payload.probeRequest(), context.deadline)
+                    guard let initialHighwater = original.highwater else { throw WorkerProtocolError.malformedFrame }
+                    let dispatchHighwater = try dependencies.withReplyDatabase(book: book, deadline: context.deadline,
+                                                                              isCancelled: { context.isCancelled }) { db in
+                        try db.exactReplyHighwater(chatRowid: original.target.chat_rowid, includesFile: input.text == nil)
+                    }
+                    observation.recordPreflight(cleanState: clean, highwater: max(initialHighwater, dispatchHighwater))
+                    return .requiresMutation
+                },
+                verify: { resolved, response, context in
+                    let original = try observation.resolved(matching: resolved.command)
+                    guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
+                    guard !context.deadline.expired else { throw WorkerProtocolError.deadlineExpired }
+                    guard response.category == .ack, MessagesReplySendACKDetail.isVerified(response.detail),
+                          original.target.isGroup || response.detail == MessagesReplySendACKDetail.alreadyRestoredVerified else {
+                        return nil
+                    }
+                    let verificationContext = WorkerObservedContext(deadline: context.deadline.capped(millisecondsFromNow: 8_000),
+                                                                    isCancelled: { context.isCancelled })
+                    return try observation.verifyAfterWorkerACK(deadline: verificationContext.deadline) {
+                        let preflight = try observation.preflight()
+                        let highwater = preflight.highwater
+                        func observe(additionalPolls: Int) throws -> PolledReplyProof {
+                            try pollReplyProof(dependencies: dependencies, book: book, expected: original,
+                                               highwater: highwater, input: input, attachmentDraft: original.attachmentDraft,
+                                               context: verificationContext, additionalPolls: additionalPolls, requireSoleOutgoing: true)
+                        }
+                        let first = try observe(additionalPolls: 20)
+                        guard first.status == "verified" else { return nil }
+                        guard let payload = original.payload else { throw WorkerProtocolError.malformedFrame }
+                        _ = try dependencies.verifyReplyCleanState(payload.probeRequest(), preflight.cleanState, verificationContext.deadline)
+                        let proof = try observe(additionalPolls: 0)
+                        guard !verificationContext.isCancelled, !verificationContext.deadline.expired,
+                              proof.matchesVerifiedReceipt(first) else { return nil }
+                        let verification = proof.relationship == .threadRoot
+                            ? (input.text == nil
+                                ? "observedState: UI clean state, database thread-root correspondence, and attachment content verified"
+                                : "observedState: UI clean state and database thread-root correspondence verified")
+                            : input.text == nil
+                                ? "observedState: UI clean state, database reply correspondence, and attachment content verified"
+                                : "observedState: UI clean state and database reply correspondence verified"
+                        observation.recordObserved(ReplyObservedVerification(relationship: proof.relationship, verification: verification,
+                                                                               proof: proof.textProof, attachmentProof: proof.attachmentProof))
+                        return verification
+                    }
                 }
-            },
-            preflight: { resolved, context in
-                let original = try observation.resolved(matching: resolved.command)
-                let current = try dependencies.withReplyDatabase(book: book, deadline: context.deadline,
-                                                                 isCancelled: { context.isCancelled }) { db in
-                    try loadBoundReplyTarget(db: &db, expected: original, input: input, highwater: original.highwater)
-                }
-                guard let fresh = current else {
-                    throw ReplyTargetDrift()
-                }
-                try validateReplySandbox(target: fresh, gate: gate)
-                try requireReplyAccessibility(dependencies.accessibilityDiagnostic())
-                guard let payload = original.payload else { throw WorkerProtocolError.malformedFrame }
-                let clean = try dependencies.captureReplyCleanState(payload.probeRequest(), context.deadline)
-                guard let initialHighwater = original.highwater else { throw WorkerProtocolError.malformedFrame }
-                let dispatchHighwater = try dependencies.withReplyDatabase(book: book, deadline: context.deadline,
-                                                                          isCancelled: { context.isCancelled }) { db in
-                    try db.exactReplyHighwater(chatRowid: original.target.chat_rowid)
-                }
-                observation.recordPreflight(cleanState: clean, highwater: max(initialHighwater, dispatchHighwater))
-                return .requiresMutation
-            },
-            verify: { resolved, response, context in
-                let original = try observation.resolved(matching: resolved.command)
-                guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
-                guard !context.deadline.expired else { throw WorkerProtocolError.deadlineExpired }
-                guard response.category == .ack, MessagesReplySendACKDetail.isVerified(response.detail) else { return nil }
-                let preflight = try observation.preflight()
-                let highwater = preflight.highwater
-                func observe(additionalPolls: Int) throws -> PolledReplyProof {
-                    try pollReplyProof(dependencies: dependencies, book: book, expected: original,
-                                       highwater: highwater, input: input, attachmentDraft: original.attachmentDraft,
-                                       context: context, additionalPolls: additionalPolls)
-                }
-                let first = try observe(additionalPolls: 20)
-                guard first.status == "verified" else { return nil }
-                guard let payload = original.payload else { throw WorkerProtocolError.malformedFrame }
-                _ = try dependencies.verifyReplyCleanState(payload.probeRequest(), preflight.cleanState, context.deadline)
-                let proof = try observe(additionalPolls: 0)
-                guard proof.matchesVerifiedReceipt(first) else { return nil }
-                let verification = proof.relationship == .threadRoot
-                    ? (input.text == nil
-                        ? "observedState: UI clean state, database thread-root correspondence, and attachment content verified"
-                        : "observedState: UI clean state and database thread-root correspondence verified")
-                    : input.text == nil
-                        ? "observedState: UI clean state, database reply correspondence, and attachment content verified"
-                        : "observedState: UI clean state and database reply correspondence verified"
-                observation.recordObserved(ReplyObservedVerification(relationship: proof.relationship, verification: verification,
-                                                                       proof: proof.textProof, attachmentProof: proof.attachmentProof))
-                return verification
-            }
-        ))
+            ))
         } catch {
             cleanupBeforeCompletedPreflight()
-            throw error
+            throw observation.reportingCleanupFailure(error)
         }
 
+        let copyLocation = observation.target()?.attachmentDraft.map { " Private staging directory for this request: " + $0.directoryPath } ?? ""
+        let uncertainGuidance = "The send may have occurred. Do not resend. Inspect the panel, the saved thread, recent outgoing messages and `messages automation status` before using `messages automation recover`. If you confirm an incorrect outgoing message and it is still eligible, use Undo Send in Messages. With Beeper’s imessage-cli installed, the equivalent is `imessage-cli undo-send OUTGOING_MESSAGE_GUID`. Replace the placeholder with the verified outgoing GUID. Never use the parent GUID or latest." + copyLocation
+        let savedMatch = "Two local database samples showed one matching outgoing reply in the requested thread. The samples cannot identify which invocation sent it. They do not rule out copies elsewhere. Do not resend. Inspect the reply panel, recent outgoing messages and `messages automation status` before further automation." + copyLocation
+        func savedReplyGuidance(allowFreshReads: Bool = true) -> String? {
+            // The launcher can fail to record a receipt after independent UI and database verification.
+            if observation.observed() != nil {
+                return "Before verification stopped, two database samples showed one matching outgoing reply in the requested thread. Its current state was not rechecked. Do not resend. Inspect the saved thread, reply panel, recent outgoing messages and `messages automation status` before further automation." + copyLocation
+            }
+            guard allowFreshReads, let target = observation.target(), let preflight = try? observation.preflight() else { return nil }
+            // Reconciliation uses only the time remaining after dispatch.
+            let remaining = observation.diagnosticDeadline(action: actionDeadline)
+            guard !remaining.expired, !Task.isCancelled else { return nil }
+            let context = WorkerObservedContext(deadline: remaining,
+                                                isCancelled: { Task.isCancelled })
+            func sample() throws -> PolledReplyProof {
+                try pollReplyProof(dependencies: dependencies, book: book, expected: target,
+                                   highwater: preflight.highwater, input: input, attachmentDraft: target.attachmentDraft,
+                                   context: context, additionalPolls: 0, requireSoleOutgoing: false)
+            }
+            guard let first = try? sample(), first.status == "verified",
+                  let second = try? sample(), second.matchesVerifiedReceipt(first) else { return nil }
+            return savedMatch
+        }
+        func interrupted(_ reason: String, allowFreshReads: Bool = true) -> Error {
+            cleanupBeforeCompletedPreflight()
+            let guidance = observation.dispatchWasRuledOut() ? "No request reached the reply worker." : (savedReplyGuidance(allowFreshReads: allowFreshReads) ?? uncertainGuidance)
+            return observation.reportingCleanupFailure(AppleError.upstream("\(reason). \(guidance)"), reason: reason)
+        }
         switch outcome {
         case .alreadyInDesiredState:
             throw WorkerProtocolError.malformedFrame
@@ -372,9 +504,9 @@ private func runReplySend(global: GlobalOptions, dependencies: MessagesCommandDe
             // observedState. Reclamation must never consume recovery evidence
             // from inside its still-uncommitted verification callback.
             var copyCleanupComplete = true
-            do { try cleanupReplyAttachmentDraftIfPresent(target.attachmentDraft) }
+            do { try cleanupReplyAttachmentDraftIfPresent(target.attachmentDraft, deadline: actionDeadline) }
             catch { copyCleanupComplete = false }
-            let data = ReplyResult(action: "messages-reply-send", experimental: true, executed: true,
+            let data = ReplyResult(action: "messages-reply-send", experimental: false, executed: true,
                                    operation_id: operationID, observed_state: "observedState",
                                    verification: verification,
                                    verification_source: input.text == nil ? MessagesReplySendACKDetail.attachmentVerificationSource : MessagesReplySendACKDetail.verificationSource,
@@ -390,50 +522,80 @@ private func runReplySend(global: GlobalOptions, dependencies: MessagesCommandDe
                                    })
             try emitWrite(global, ExecutedWrite(data), sandboxActive: gate.sandboxActive) { verification }
         case .timedOut:
-            cleanupBeforeCompletedPreflight()
-            throw AppleError.upstream("Messages reply automation timed out; send may have occurred. An unresolved pending operation may block later writes until `messages automation status` and `messages automation recover` resolve it")
+            throw interrupted("Messages reply automation timed out")
         case .cancelled:
-            cleanupBeforeCompletedPreflight()
-            throw AppleError.upstream("Messages reply automation was cancelled; send may have occurred. Check `messages automation status` before retrying")
+            throw interrupted("Messages reply automation was cancelled", allowFreshReads: false)
         case .verificationFailed:
-            throw AppleError.upstream("Messages reply automation could not verify UI cleanup and database correspondence; send may have occurred. Check `messages automation status` before retrying")
+            throw AppleError.upstream("Messages reply automation could not verify completion. \(savedReplyGuidance() ?? uncertainGuidance)")
         case .requestNotSent(let value), .spawnOrSetupFailedBeforeRequest(let value):
-            try? cleanupReplyAttachmentDraftIfPresent(observation.target()?.attachmentDraft)
-            throw replyStateError(value)
-        case .childRefusedOrFailed(let value), .protocolViolation(let value):
-            throw replyStateError(value + ". The send may have occurred. Do not resend. "
-                + "Check `messages automation status` and inspect the conversation before using `messages automation recover`.")
+            observation.cleanupUndispatchedCopy(observation.target()?.attachmentDraft, deadline: actionDeadline)
+            let detail = uncheckedReplyDetail(value)
+            throw observation.reportingCleanupFailure(replyStateError(detail + ". No request reached the reply worker."), reason: detail)
+        case .protocolViolation("no-delivery-journal-unverified"):
+            throw replyStateError("No request reached the reply worker. The automation journal state could not be confirmed. Preserve any private copy and inspect automation status before further action." + copyLocation)
+        case .childRefusedOrFailed(let detail) where detail.hasPrefix("reply-post-chooser:"):
+            let reason = String(detail.dropFirst("reply-post-chooser:".count))
+            throw replyStateError(uncheckedReplyDetail(reason) + ". " + (savedReplyGuidance() ?? uncertainGuidance))
+        case .childRefusedOrFailed(let detail) where detail.hasPrefix("reply-post-return:"):
+            let reason = String(detail.dropFirst("reply-post-return:".count))
+            throw replyStateError(uncheckedReplyDetail(reason) + ". " + (savedReplyGuidance() ?? uncertainGuidance))
+        case .childRefusedOrFailed(let detail) where observation.hasParentVerificationEvidence():
+            throw replyStateError(uncheckedReplyDetail(detail) + ". " + (savedReplyGuidance() ?? uncertainGuidance))
+        case .childRefusedOrFailed(let detail) where detail.hasPrefix("reply-pre-return:") &&
+                WorkerOperationResult.refused(detail).detail == detail:
+            let reason = String(detail.dropFirst("reply-pre-return:".count))
+            throw replyStateError(uncheckedReplyDetail(reason) + ". The worker received the request but did not attempt to send the reply. Inspect the reply panel, clipboard and automation status before further action. Do not repeat the command." + copyLocation)
+        case .protocolViolation(let detail):
+            let guidance = observation.dispatchWasRuledOut() ? "No request reached the reply worker." : (savedReplyGuidance() ?? uncertainGuidance)
+            throw replyStateError(uncheckedReplyDetail(detail) + ". " + guidance)
+        case .childRefusedOrFailed(let detail) where ["target-drift-verification", "target-drift-verification-window-mismatch",
+                "target-drift-verification-relationship-count-changed"].contains(detail) ||
+                detail.hasPrefix("reply-attachment-ownership-after-return-"):
+            throw replyStateError(uncheckedReplyDetail(detail) + ". " + (savedReplyGuidance() ?? uncertainGuidance))
+        case .childRefusedOrFailed(let value):
+            let panel = (value.contains("composer-readiness") || value.contains("verification")) ? " Inspect the open reply panel before further automation." : ""
+            let guidance = observation.dispatchWasRuledOut() ? "No request reached the reply worker." : (savedReplyGuidance() ?? uncertainGuidance)
+            throw replyStateError(uncheckedReplyDetail(value) + "." + panel + " " + guidance)
         }
     }
 }
 
 private struct ReplyInput {
     let text: String?
-    let filePath: String?
+    let source: PinnedReplyAttachmentSource?
     let attachmentPreview: ReplyAttachmentPreview?
 
     func prepareAttachmentDraftIfNeeded(stateRoot: String, deadline: WorkerDeadline) throws -> MessagesReplyAttachmentDraftEvidence? {
-        guard let filePath else { return nil }
-        let scratch = URL(fileURLWithPath: stateRoot, isDirectory: true).appendingPathComponent("reply-attachments", isDirectory: true)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        return try prepareReplyAttachmentDraftCopy(rawFilePath: filePath, scratchRoot: scratch.path,
-                                                   home: FileManager.default.homeDirectoryForCurrentUser.path,
-                                                   deadline: deadline)
+        guard let source else { return nil }
+        let staging = deadline.capped(millisecondsFromNow: 10_000)
+        func check() throws {
+            guard !Task.isCancelled else { throw WorkerProtocolError.cancelled }
+            try checkMessagesAXDeadline(staging)
+        }
+        try check()
+        let scratch = try openReplyStagingDirectory(stateRoot: stateRoot, check: check)
+        return try prepareReplyAttachmentDraftCopy(source: source, scratchRoot: scratch.path,
+            deadline: staging, cleanupDeadline: deadline, stagingHandle: scratch.handle)
     }
 }
 
-private func resolveReplyInput(text: String?, file: String?, home: String) throws -> ReplyInput {
+private func resolveReplyInput(text: String?, file: String?, home: String, executing: Bool) throws -> ReplyInput {
     switch (text, file) {
     case (.some(let value), nil):
         try validateReplyText(value)
-        return ReplyInput(text: value, filePath: nil, attachmentPreview: nil)
+        return ReplyInput(text: value, source: nil, attachmentPreview: nil)
     case (nil, .some(let raw)):
+        if executing {
+            let source = try PinnedReplyAttachmentSource(rawPath: raw, home: home)
+            return ReplyInput(text: nil, source: source, attachmentPreview: ReplyAttachmentPreview(
+                path: source.path, basename: source.basename, size: source.size))
+        }
         let resolved = try AttachmentSource.resolve(raw, home: home)
         let attrs = try FileManager.default.attributesOfItem(atPath: resolved)
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         let basename = URL(fileURLWithPath: resolved).lastPathComponent
         try validateReplyAttachmentDraftBasename(basename)
-        return ReplyInput(text: nil, filePath: resolved,
+        return ReplyInput(text: nil, source: nil,
                           attachmentPreview: ReplyAttachmentPreview(path: resolved, basename: basename, size: size))
     default:
         throw AppleError.validation("pass exactly one of --body or --file")
@@ -443,9 +605,14 @@ private func resolveReplyInput(text: String?, file: String?, home: String) throw
 private func validateReplyText(_ text: String) throws {
     guard !text.isEmpty else { throw AppleError.validation("reply text must be nonempty") }
     guard text.utf8.count <= 2048 else { throw AppleError.validation("reply text must be at most 2048 UTF-8 bytes") }
+    guard !text.unicodeScalars.contains("\u{FFFC}") else {
+        throw AppleError.validation("reply text cannot contain an attachment marker (U+FFFC)")
+    }
 }
 
 private protocol ReplyTargetOptions {
+    var witnessReplyGuid: String? { get }
+    var expectedHandle: [String] { get }
     var chatRowid: Int64? { get }
     var chatGuid: String? { get }
     var messageRowid: Int64? { get }
@@ -455,21 +622,64 @@ private protocol ReplyTargetOptions {
 
 extension ReplySend: ReplyTargetOptions {}
 
+func requireReplyPart(_ text: String?, _ span: NativeMessageParts.UTF16Range?) throws -> (String, NativeMessageParts.UTF16Range) {
+    guard let text, let span else {
+        throw AppleError.validation("The selected reply part has no extractable text. Choose a text part.")
+    }
+    return (text, span)
+}
+
 private func resolveReplyTarget(db: inout ChatDB, options: any ReplyTargetOptions, input: ReplyInput,
                                 attachmentDraft: MessagesReplyAttachmentDraftEvidence?, highwater: Int64?,
-                                sandboxPrefix: String?, allowingGroupPreview: Bool = false) throws -> ReplyResolvedTarget {
+                                sandboxPrefix: String?, allowingGroupTarget: Bool = false, requiringDirectIMessage: Bool = true) throws -> ReplyResolvedTarget {
     let (target, message) = try db.exactReplyTargetWithMessage(
         chat: try parseReplyChatSelector(rowid: options.chatRowid, guid: options.chatGuid),
         message: try parseReplyMessageSelector(rowid: options.messageRowid, guid: options.messageGuid),
-        partIndex: options.partIndex, allowingNested: true, allowingGroupPreview: allowingGroupPreview)
+        partIndex: options.partIndex, allowingNested: true, allowingGroupTarget: allowingGroupTarget,
+        requiringDirectIMessage: requiringDirectIMessage)
     if let prefix = sandboxPrefix, !message.hasReplyTargetLabel(prefix) {
         throw AppleError.safetyViolation("sandboxed Messages reply target must be labeled \(prefix)")
     }
-    let body = message.body ?? ""
+    var body = message.body ?? ""
     let relationshipDigest = try replyRelationshipDigest(target)
     let payload: MessagesReplySendRequest?
     let payloadData: Data?
-    if !target.isGroup && (input.text != nil || attachmentDraft != nil) {
+    var witness: ReplyThreadWitness?
+    if let child = options.witnessReplyGuid {
+        guard (!target.isGroup || sandboxPrefix == nil), options.chatGuid != nil, options.messageGuid != nil,
+              options.partIndex != nil, target.thread_root.message_rowid == target.message_rowid,
+              let rootText = message.wholeWitnessRootText(part: target.native_part),
+              options.expectedHandle.count == target.participants.count,
+              target.participants.allSatisfy({ member in options.expectedHandle.filter { Send.isAllowlisted(member, among: [$0]) }.count == 1 }),
+              options.expectedHandle.allSatisfy({ handle in target.participants.filter { Send.isAllowlisted(handle, among: [$0]) }.count == 1 })
+        else { throw AppleError.validation("Witnessed replies require --chat-guid, a single-part thread root selected with --message-guid and --part-index, and the full --expected-handle roster.") }
+        body = rootText
+        guard target.part_guid == nil, try db.exactReplyHasNoAttachments(messageRowid: target.message_rowid) else {
+            throw AppleError.validation("A witnessed reply requires a text root part without an attachment.")
+        }
+        let (childRowID, childText, childIsFromMe) = try db.replyThreadWitness(chatID: target.chat_rowid, rootGUID: target.message_guid,
+                                                     part: target.native_part, childGUID: child)
+        guard (12...4096).contains(childText.utf8.count), (12...4096).contains(body.utf8.count),
+              !ReplyThreadWitness.couldDisplay(Data(body.utf8), in: Data(childText.utf8)),
+              !ReplyThreadWitness.couldDisplay(Data(childText.utf8), in: Data(body.utf8)) else {
+            throw AppleError.validation("The root and witness texts must each contain 12–4096 UTF-8 bytes. Neither may contain the other's bytes in order, even with gaps between those bytes.")
+        }
+        witness = ReplyThreadWitness(childRowID: childRowID, childGUID: child, childIsFromMe: childIsFromMe, childDigest: try AppleAutomationJournal.targetDigest(forOpaqueIdentifier: childText).value,
+                                    directChat: target.isGroup ? nil : true)
+    } else if !options.expectedHandle.isEmpty {
+        throw AppleError.validation("Pass --witness-reply-guid with the saved participant roster.")
+    }
+    if (!target.isGroup || witness != nil) && (input.text != nil || attachmentDraft != nil) {
+        var directPartDigest: String?
+        var directPartRange: NativeMessageParts.UTF16Range?
+        if witness == nil {
+            let (partText, span) = try requireReplyPart(message.textForActionPart(target.native_part),
+                message.uniqueNativeActionPart(requested: target.native_part)?.utf16Ranges.first)
+            if span != .init(location: 0, length: body.utf16.count) || !partText.utf8.elementsEqual(body.utf8) {
+                directPartRange = span
+                directPartDigest = try AppleAutomationJournal.targetDigest(forOpaqueIdentifier: partText).value
+            }
+        }
         do {
             let built = try MessagesReplySendRequest(chatGUID: target.chat_guid ?? "",
                                                      messageGUID: target.message_guid,
@@ -477,6 +687,7 @@ private func resolveReplyTarget(db: inout ChatDB, options: any ReplyTargetOption
                                                      nativePartGUID: "p:\(target.native_part)/\(target.message_guid)",
                                                      expectedChatRowID: target.chat_rowid,
                                                      expectedMessageRowID: target.message_rowid,
+                                                     highwater: highwater ?? max(target.message_rowid, witness?.childRowID ?? 0),
                                                      expectedParticipantHandles: target.participants,
                                                      expectedIsFromMe: target.is_from_me,
                                                      expectedBodySHA256: AppleAutomationJournal.targetDigest(forOpaqueIdentifier: body).value,
@@ -486,11 +697,16 @@ private func resolveReplyTarget(db: inout ChatDB, options: any ReplyTargetOption
                                                      attachmentDraft: attachmentDraft,
                                                      expectedThreadRelationshipSHA256: relationshipDigest,
                                                      explicitPart: options.partIndex != nil,
-                                                     expectedAttachmentGUID: target.part_guid, sandboxPrefix: sandboxPrefix)
+                                                     expectedAttachmentGUID: target.part_guid, directPartDigest: directPartDigest,
+                                                     directPartRange: directPartRange, sandboxPrefix: sandboxPrefix, threadWitness: witness)
             payload = built
             payloadData = try built.workerPayloadData()
+        } catch is MessagesReplySendRequest.PayloadTooLarge {
+            let advice = input.text == nil ? "The required file evidence does not fit." : "Try a shorter reply."
+            let rosterAdvice = target.isGroup ? " Keep the complete roster." : ""
+            throw AppleError.validation("The encoded reply exceeds 4,096 bytes including the target, roster and content. \(advice)\(rosterAdvice)")
         } catch {
-            throw AppleError.validation("reply target or reply content exceeds bounded worker payload")
+            throw AppleError.validation("The target or content is unsupported for this reply.")
         }
     } else {
         payload = nil
@@ -514,28 +730,39 @@ private func resolveReplyTarget(db: inout ChatDB, options: any ReplyTargetOption
     return ReplyResolvedTarget(target: target, selection: ReplySendOptions(options), message: message, text: input.text,
                                attachmentDraft: attachmentDraft, highwater: highwater, payload: payload,
                                workerCommand: try payloadData.map { try WorkerCommand(name: "messages.reply.send", payload: $0) },
-                               binding: binding, relationshipDigest: relationshipDigest)
+                               binding: binding, relationshipDigest: relationshipDigest, threadWitness: witness)
 }
 
 private func sameReplyTargetIdentity(_ fresh: ReplyResolvedTarget, _ expected: ReplyResolvedTarget) -> Bool {
-    fresh.target.chat_rowid == expected.target.chat_rowid &&
-        byteEqual(fresh.target.chat_guid, expected.target.chat_guid) &&
+    fresh.target.matchesConversation(expected.target) &&
         fresh.target.message_rowid == expected.target.message_rowid &&
         byteEqual(fresh.target.message_guid, expected.target.message_guid) &&
         fresh.target.native_part == expected.target.native_part &&
         byteEqual(fresh.target.part_guid, expected.target.part_guid) &&
+        fresh.message.uniqueNativeActionPart(requested: fresh.target.native_part)?.utf16Ranges ==
+            expected.message.uniqueNativeActionPart(requested: expected.target.native_part)?.utf16Ranges &&
+        byteEqual(fresh.message.textForActionPart(fresh.target.native_part),
+                  expected.message.textForActionPart(expected.target.native_part)) &&
         fresh.target.is_from_me == expected.target.is_from_me &&
+        fresh.target.isGroup == expected.target.isGroup &&
+        fresh.threadWitness?.directChat == expected.threadWitness?.directChat &&
+        fresh.threadWitness?.childRowID == expected.threadWitness?.childRowID &&
+        fresh.threadWitness?.childIsFromMe == expected.threadWitness?.childIsFromMe &&
+        byteEqual(fresh.threadWitness?.childGUID, expected.threadWitness?.childGUID) &&
+        byteEqual(fresh.threadWitness?.childDigest, expected.threadWitness?.childDigest) &&
         byteEqual(fresh.relationshipDigest, expected.relationshipDigest) &&
-        byteEqual(fresh.message.body, expected.message.body) &&
-        fresh.participants.count == expected.participants.count &&
-        zip(fresh.participants, expected.participants).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
+        byteEqual(fresh.message.body, expected.message.body)
 }
 
 private func loadBoundReplyTarget(db: inout ChatDB, expected: ReplyResolvedTarget, input: ReplyInput, highwater: Int64?) throws -> ReplyResolvedTarget? {
     let fresh = try resolveReplyTarget(db: &db, options: expected.selection, input: input,
                                        attachmentDraft: expected.attachmentDraft, highwater: highwater,
-                                       sandboxPrefix: expected.payload?.sandboxPrefix)
+                                       sandboxPrefix: expected.payload?.sandboxPrefix, allowingGroupTarget: expected.target.isGroup)
     guard sameReplyTargetIdentity(fresh, expected) else { return nil }
+    if fresh.threadWitness == nil {
+        guard fresh.target.part_guid == nil,
+              try db.exactReplyHasNoAttachments(messageRowid: fresh.target.message_rowid) else { return nil }
+    }
     if let lhs = fresh.workerCommand, let rhs = expected.workerCommand {
         guard sameReplyWorkerCommand(lhs, rhs) else { return nil }
     } else if fresh.workerCommand != nil || expected.workerCommand != nil {
@@ -545,12 +772,16 @@ private func loadBoundReplyTarget(db: inout ChatDB, expected: ReplyResolvedTarge
 }
 
 private struct ReplySendOptions: ReplyTargetOptions {
+    let witnessReplyGuid: String?
+    let expectedHandle: [String]
     let chatRowid: Int64?
     let chatGuid: String?
     let messageRowid: Int64?
     let messageGuid: String?
     let partIndex: Int?
     init(_ options: any ReplyTargetOptions) {
+        witnessReplyGuid = options.witnessReplyGuid
+        expectedHandle = options.expectedHandle
         chatRowid = options.chatRowid
         chatGuid = options.chatGuid
         messageRowid = options.messageRowid
@@ -612,62 +843,64 @@ private struct PolledReplyProof {
             && byteEqual(attachmentProof?.attachment_filename, first.attachmentProof?.attachment_filename)
     }
 
-    func hasUniqueDestination(in db: ChatDB, chatRowid: Int64) throws -> Bool {
+    func hasUniqueDestination(in db: ChatDB, chatRowid: Int64, expectedText: String?) throws -> Bool {
         guard let rowid = textProof?.message_rowid ?? attachmentProof?.message_rowid,
               let guid = textProof?.message_guid ?? attachmentProof?.message_guid else { return false }
-        return try db.exactReplyResultBelongsToChat(messageRowid: rowid, guid: guid, chatRowid: chatRowid)
+        guard try db.exactReplyResultBelongsToChat(messageRowid: rowid, guid: guid, chatRowid: chatRowid) else { return false }
+        if textProof != nil {
+            guard let expectedText else { return false }
+            return try db.exactReplyHasNoAttachments(messageRowid: rowid, expectedText: expectedText)
+        }
+        return true
     }
 }
 
 private func pollReplyProof(dependencies: MessagesCommandDependencies, book: AddressBook,
                             expected: ReplyResolvedTarget, highwater: Int64,
                             input: ReplyInput, attachmentDraft: MessagesReplyAttachmentDraftEvidence?,
-                            context: WorkerObservedContext, additionalPolls: Int) throws -> PolledReplyProof {
+                            context: WorkerObservedContext, additionalPolls: Int,
+                            requireSoleOutgoing: Bool) throws -> PolledReplyProof {
     var last = PolledReplyProof(relationship: .requestedTarget, status: "waiting", textProof: nil, attachmentProof: nil)
     for attempt in 0...additionalPolls {
         guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
         guard !context.deadline.expired else { throw WorkerProtocolError.deadlineExpired }
-        last = try dependencies.withReplyDatabase(book: book, deadline: context.deadline,
+        let sampleDeadline = context.deadline.replyDatabaseSampleDeadline
+        func checkSample() throws {
+            guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
+            guard !sampleDeadline.expired else { throw WorkerProtocolError.deadlineExpired }
+        }
+        last = try dependencies.withReplyDatabase(book: book, deadline: sampleDeadline,
                                                   isCancelled: { context.isCancelled }) { db in
-            guard try loadBoundReplyTarget(db: &db, expected: expected, input: input, highwater: highwater) != nil else {
+            guard try loadBoundReplyTarget(db: &db, expected: expected, input: input, highwater: expected.highwater) != nil else {
                 throw ReplyTargetDrift()
             }
             let target = expected.target
             let scan = try db.exactReplyRows(chatRowid: target.chat_rowid, afterHighwater: highwater)
             let proofResult: PolledReplyProof
+            let nested = target.message_rowid != target.thread_root.message_rowid
+            let relationship: ReplyProofRelationship = nested ? .threadRoot : .requestedTarget
             if let expectedText = input.text {
-                var proof = try ChatDB.judgeExactReplyCorrespondence(scan: scan, target: target, expectedText: expectedText)
-                var relationship = ReplyProofRelationship.requestedTarget
-                if expected.relationshipDigest != nil, proof.reason == "matching-row-wrong-parent" {
-                    proof = try ChatDB.judgeExactReplyThreadRootCorrespondence(scan: scan, target: target, expectedText: expectedText)
-                    relationship = .threadRoot
-                }
+                let proof = try nested
+                    ? ChatDB.judgeExactReplyThreadRootCorrespondence(scan: scan, target: target, expectedText: expectedText)
+                    : ChatDB.judgeExactReplyCorrespondence(scan: scan, target: target, expectedText: expectedText)
                 proofResult = PolledReplyProof(relationship: relationship, status: proof.status, textProof: proof, attachmentProof: nil)
             } else if let attachmentDraft {
-                var proof = try db.exactReplyAttachmentCorrespondence(scan: scan,
-                                                                      target: target,
-                                                                      expectedAttachmentSHA256: attachmentDraft.copySHA256,
-                                                                      expectedAttachmentSize: attachmentDraft.copySize,
-                                                                      checkpoint: {
-                                                                          guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
-                                                                          guard !context.deadline.expired else { throw WorkerProtocolError.deadlineExpired }
-                                                                      })
-                var relationship = ReplyProofRelationship.requestedTarget
-                if expected.relationshipDigest != nil, proof.reason == "matching-row-wrong-parent" {
-                    proof = try db.exactReplyThreadRootAttachmentCorrespondence(scan: scan,
-                                                                               target: target,
-                                                                               expectedAttachmentSHA256: attachmentDraft.copySHA256,
-                                                                               expectedAttachmentSize: attachmentDraft.copySize,
-                                                                               checkpoint: {
-                                                                                   guard !context.isCancelled else { throw WorkerProtocolError.cancelled }
-                                                                                   guard !context.deadline.expired else { throw WorkerProtocolError.deadlineExpired }
-                                                                               })
-                    relationship = .threadRoot
-                }
+                let proof = try nested
+                    ? db.exactReplyThreadRootAttachmentCorrespondence(scan: scan, target: target,
+                        expectedAttachmentSHA256: attachmentDraft.copySHA256,
+                        expectedAttachmentSize: attachmentDraft.copySize, checkpoint: checkSample)
+                    : db.exactReplyAttachmentCorrespondence(scan: scan, target: target,
+                        expectedAttachmentSHA256: attachmentDraft.copySHA256,
+                        expectedAttachmentSize: attachmentDraft.copySize, checkpoint: checkSample)
                 proofResult = PolledReplyProof(relationship: relationship, status: proof.status, textProof: nil, attachmentProof: proof)
             } else { throw WorkerProtocolError.malformedFrame }
-            if proofResult.status == "verified", try !proofResult.hasUniqueDestination(in: db, chatRowid: target.chat_rowid) {
-                return PolledReplyProof(relationship: proofResult.relationship, status: "uncertain", textProof: nil, attachmentProof: nil)
+            if proofResult.status == "verified" {
+                let uncertain = PolledReplyProof(relationship: proofResult.relationship, status: "uncertain", textProof: nil, attachmentProof: nil)
+                guard try proofResult.hasUniqueDestination(in: db, chatRowid: target.chat_rowid, expectedText: input.text) else { return uncertain }
+                if requireSoleOutgoing {
+                    guard let rowid = proofResult.textProof?.message_rowid ?? proofResult.attachmentProof?.message_rowid,
+                          try db.isSoleFreshOutgoingReply(rowid, after: highwater) else { return uncertain }
+                }
             }
             return proofResult
         }
@@ -680,9 +913,10 @@ private func pollReplyProof(dependencies: MessagesCommandDependencies, book: Add
     return last
 }
 
-private func cleanupReplyAttachmentDraftIfPresent(_ draft: MessagesReplyAttachmentDraftEvidence?) throws {
+private func cleanupReplyAttachmentDraftIfPresent(_ draft: MessagesReplyAttachmentDraftEvidence?, deadline: WorkerDeadline) throws {
     guard let draft else { return }
-    _ = try removeReplyAttachmentDraftCopyIfOwned(draft, deadline: .millisecondsFromNow(5_000))
+    guard !deadline.expired else { throw WorkerProtocolError.deadlineExpired }
+    _ = try removeReplyAttachmentDraftCopyIfOwned(draft, deadline: deadline.capped(millisecondsFromNow: 5_000))
 }
 
 private func replyAttachmentResult(_ proof: ChatDB.ExactReplyAttachmentCorrespondence,
@@ -715,6 +949,14 @@ private func outputTarget(_ resolved: ReplyResolvedTarget) -> ReplyTargetOutput 
                       root_is_from_me: resolved.target.root_is_from_me,
                       is_from_me: resolved.target.is_from_me,
                       thread_root: replyThreadRootOutput(resolved.target))
+}
+
+// An obsolete stage label is never evidence of an identifiable unsent file.
+private func uncheckedReplyDetail(_ detail: String) -> String {
+    if detail.hasPrefix("reply-direct-file-staged-for-operator") || detail.hasPrefix("reply-group-file-staged-for-operator") {
+        return "Reply file staging could not be verified"
+    }
+    return detail
 }
 
 private func replyStateError(_ detail: String) -> Error {

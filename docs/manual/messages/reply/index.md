@@ -1,6 +1,6 @@
 # apple messages reply
 
-Read a specific message thread or send a reply.
+Read or send exact threaded replies in Messages.
 
 ## Synopsis
 
@@ -10,12 +10,12 @@ apple messages reply
 
 ## Description
 
-Read a specific reply thread by its conversation, root, and part. The send subcommand supports experimental exact replies. It sends text or one file in a direct conversation and can preview a reply to an exact iMessage group target.
+Read or reply with text or one file by chat, root and part. Witnessed replies check roster and bubbles. Leave Messages untouched.
 
 ## Subcommands
 
 - [`read`](./read.md) — Read one native reply thread by conversation, root message GUID and part.
-- [`send`](./send.md) — Send a direct reply or preview a group reply to an exact message.
+- [`send`](./send.md) — Send text or one file to an exact thread in a direct or group iMessage chat.
 
 ## Inherited options
 
@@ -48,7 +48,7 @@ apple messages reply send --chat-rowid 42 --message-rowid 123 --part-index 2 --f
 
 ## Notes
 
-Reply sends are experimental UI handoffs. Dry run resolves the exact selected target, its supported thread relationship, and sandbox policy without driving Messages UI or creating journal state; attachment dry runs also resolve the shared attachment source and preview the selected file path, basename and byte count without creating a draft copy. Execution requires `--experimental-ui-handoff`, the shared Messages automation journal, Accessibility trust and a direct one-recipient conversation. Outside test mode, a dry run can resolve an iMessage group with 1 to 32 identifiable participants. Group previews report only the participant count. Agent-run live writes must use the sandbox and target only operator-approved test recipients.
+Dry runs check target, thread and sandbox without UI, journal writes or copying. File previews show path, name and size. Sends need Accessibility, journal and verified chat. Test mode blocks group sends. Outside it, preview counts 1–32 identifiable members. Group sends require the roster and a reply witness. DMs can omit both. Agents must use the sandbox and send only to the operator’s own number.
 
 ## Output
 

@@ -16,7 +16,7 @@ public struct MessagesCommand: ParsableCommand {
         abstract: "iMessage / SMS — send, read, search.",
         subcommands: [
             Recent.self, Send_.self, FindContact.self, Chats.self, Search.self,
-            Conversations.self, History.self, Get.self, MessagesWatch.self, MessagesEventStreams.self,
+            Conversations.self, ResolveGroup.self, History.self, Get.self, MessagesWatch.self, MessagesEventStreams.self,
             Reaction.self, Reply.self, MessagesAttachment.self, MessagesEdit.self, MessagesAutomation.self,
             CheckAvailability.self, CheckDB.self, CheckContacts.self, CheckAddressBook.self,
             Doctor.self,
@@ -29,7 +29,7 @@ public struct MessagesCommand: ParsableCommand {
     /// smoke test's ok=false contract, and gives agents a machine-readable nudge).
     public func run() throws {
         try runGuarded(tool: "messages") {
-            throw AppleError.validation("specify a subcommand: recent, send, find-contact, chats, search, conversations, history, get, watch, event-streams, reaction, reply, attachment, edit, automation, check-availability, check-db, check-contacts, check-addressbook, doctor")
+            throw AppleError.validation("specify a subcommand: recent, send, find-contact, chats, search, conversations, resolve-group, history, get, watch, event-streams, reaction, reply, attachment, edit, automation, check-availability, check-db, check-contacts, check-addressbook, doctor")
         }
     }
 }
@@ -61,6 +61,8 @@ struct MessagesCommandDependencies: Sendable {
     var accessibilityDiagnostic: @Sendable () -> Permissions.AccessibilityPreflight
     var hasFullDiskAccess: @Sendable () -> Bool
     var messagesAutomationStateRoot: @Sendable () -> String
+    var requireReplyFileBuild: @Sendable () throws -> Void
+    var requireEmptyReplyClipboard: @Sendable (WorkerDeadline) throws -> Void
     var launchObservedWorker: @Sendable (WorkerObservedAction) throws -> WorkerObservedOutcome
     var captureReplyCleanState: @Sendable (MessagesReplyComposerProbeRequest, WorkerDeadline) throws -> MessagesReplyCleanStateToken
     var verifyReplyCleanState: @Sendable (MessagesReplyComposerProbeRequest, MessagesReplyCleanStateToken, WorkerDeadline) throws -> String
@@ -83,6 +85,12 @@ struct MessagesCommandDependencies: Sendable {
         accessibilityDiagnostic: Permissions.accessibilityPreflight,
         hasFullDiskAccess: Permissions.hasFullDiskAccess,
         messagesAutomationStateRoot: MessagesAutomationState.productionRoot,
+        requireReplyFileBuild: {
+            try MessagesReplyChooserBuild.requireStagingSupport(bundleURL: LiveMessagesReactionAXDriver.applicationURL)
+        },
+        requireEmptyReplyClipboard: { deadline in
+            _ = try LiveMessagesClipboard().emptySnapshot(deadline: deadline)
+        },
         launchObservedWorker: { try WorkerLauncher().launchObserved($0) },
         captureReplyCleanState: { request, deadline in
             let state = try MessagesReplyComposerAXAutomation().captureStartingDraftSafetyState(request, deadline: deadline)
@@ -724,7 +732,8 @@ package func parseMessageSelector(rowid: Int64?, guid: String?) throws -> ChatDB
 struct Conversations: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "conversations",
-        abstract: "List all conversations: 1:1 chats, named groups, and unnamed groups.")
+        abstract: "List all conversations: 1:1 chats, named groups, and unnamed groups.",
+        discussion: "Use messages resolve-group to identify a group by name or Contacts participants and retain its exact chat GUID.")
     @OptionGroup var global: GlobalOptions
     @Option(name: .long, help: "Max conversations to return (default 100, max 1000).")
     var limit: Int = exactReadDefaultLimit

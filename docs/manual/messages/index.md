@@ -30,7 +30,8 @@ apple messages
 - [`history`](./history.md) — Read one conversation by exact chat GUID or local chat ROWID.
 - [`reaction`](./reaction/index.md) — Inspect or mutate an exact message reaction.
 - [`recent`](./recent.md) — Recent messages across ALL chats in the last N hours (optionally by contact).
-- [`reply`](./reply/index.md) — Read a specific message thread or send a reply.
+- [`reply`](./reply/index.md) — Read or send exact threaded replies in Messages.
+- [`resolve-group`](./resolve-group.md) — Identify an iMessage group by saved GUID, group name, or participant roster.
 - [`search`](./search.md) — Search messages: fuzzy (WRatio) + threshold + time window (or contains/exact).
 - [`send`](./send.md) — Send an iMessage/SMS (sends on call; --dry-run previews).
 - [`watch`](./watch.md) — Observe Messages changes as newline-delimited JSON and resume from a saved cursor.

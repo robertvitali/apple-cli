@@ -83,14 +83,26 @@ protocol MessagesAXElement: AnyObject {
     func relationshipCount(_ attribute: MessagesAXRelationshipAttribute, limit: Int,
                            deadline: WorkerDeadline) throws -> MessagesAXRelationshipCount
     func setValue(_ value: String, deadline: WorkerDeadline) throws
+    func setValue(_ value: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws
     func focused(deadline: WorkerDeadline) throws -> Bool?
     func mainWindow(deadline: WorkerDeadline) throws -> Bool?
     func bodyValueEvidence(deadline: WorkerDeadline) throws -> MessagesAXBodyValueEvidence
     func bodyTextSnapshot(deadline: WorkerDeadline) throws -> MessagesAXBodyTextSnapshot
     func performAction(named name: String, deadline: WorkerDeadline) throws
+    func performAction(named name: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws
 }
 
 extension MessagesAXElement {
+    func setValue(_ value: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws {
+        try checkMessagesAXDeadline(deadline)
+        try setValue(value, deadline: latestStart)
+    }
+
+    func performAction(named name: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws {
+        try checkMessagesAXDeadline(deadline)
+        try performAction(named: name, deadline: latestStart)
+    }
+
     func relationshipCount(_ attribute: MessagesAXRelationshipAttribute, limit: Int,
                            deadline: WorkerDeadline) throws -> MessagesAXRelationshipCount {
         throw MessagesAXNavigationError.unknownAXValue
@@ -325,6 +337,10 @@ final class LiveAXElement: MessagesAXElement {
 
     func window(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? {
         try elementAttribute(kAXWindowAttribute, deadline: deadline)
+    }
+
+    func menuBar(deadline: WorkerDeadline) throws -> LiveAXElement? {
+        try elementAttribute(kAXMenuBarAttribute, deadline: deadline)
     }
 
     func focusedElement(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? {
@@ -714,15 +730,28 @@ final class LiveAXElement: MessagesAXElement {
     }
 
     func performAction(named name: String, deadline: WorkerDeadline) throws {
+        try performAction(named: name, latestStart: deadline, deadline: deadline)
+    }
+
+    func performAction(named name: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws {
+        // Limit how old the preflight can be without shortening the time
+        // available to acknowledge an action that has already started.
         try prepareMutation(deadline)
+        try checkMessagesAXDeadline(latestStart)
         let status = AXUIElementPerformAction(element, name as CFString)
         try checkMessagesAXDeadline(deadline)
         guard status == .success else { throw MessagesAXNavigationError.axFailure }
     }
 
     func setValue(_ value: String, deadline: WorkerDeadline) throws {
+        try setValue(value, latestStart: deadline, deadline: deadline)
+    }
+
+    func setValue(_ value: String, latestStart: WorkerDeadline, deadline: WorkerDeadline) throws {
         try prepareMutation(deadline)
-        let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+        let text = value as CFString
+        try checkMessagesAXDeadline(latestStart)
+        let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text)
         try checkMessagesAXDeadline(deadline)
         guard status == .success else { throw MessagesAXNavigationError.axFailure }
     }

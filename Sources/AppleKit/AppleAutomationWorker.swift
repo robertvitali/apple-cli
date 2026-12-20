@@ -2,11 +2,18 @@ import Darwin
 import Foundation
 
 package struct WorkerDeadline: Codable, Equatable, Sendable {
-    let uptimeNanoseconds: UInt64
+    package let uptimeNanoseconds: UInt64
     package static func millisecondsFromNow(_ milliseconds: UInt64) -> WorkerDeadline {
         let now = DispatchTime.now().uptimeNanoseconds
         let add = milliseconds > UInt64.max / 1_000_000 ? UInt64.max : milliseconds * 1_000_000
         return WorkerDeadline(uptimeNanoseconds: now > UInt64.max - add ? UInt64.max : now + add)
+    }
+    package func capped(millisecondsFromNow milliseconds: UInt64) -> WorkerDeadline {
+        let cap = Self.millisecondsFromNow(milliseconds)
+        return cap.uptimeNanoseconds < uptimeNanoseconds ? cap : self
+    }
+    package func reserving(nanoseconds: UInt64) -> WorkerDeadline {
+        WorkerDeadline(uptimeNanoseconds: uptimeNanoseconds > nanoseconds ? uptimeNanoseconds - nanoseconds : 0)
     }
     package var expired: Bool { remainingNanoseconds == 0 }
     package var remainingNanoseconds: UInt64 {
@@ -146,7 +153,7 @@ package struct WorkerOperationResult: Equatable, Sendable {
     package init(_ category: WorkerResponseCategory, detail: String? = nil,
                  conversationResultDigest: AppleAutomationJournal.TargetDigest? = nil) {
         self.category = category
-        self.detail = Self.safeDetail(detail)
+        self.detail = Self.safeDetail(detail, category: category)
         self.conversationResultDigest = category == .ack && detail == "conversation-create-persisted-verified"
             ? conversationResultDigest : nil
     }
@@ -231,9 +238,14 @@ package struct WorkerOperationResult: Equatable, Sendable {
         "reply-composer-original-draft-drift",
         "reply-composer-text-mismatch",
         "reply-composer-possible-draft-remains",
+        "reply-attachment-clipboard-not-empty",
         "reply-attachment-clipboard-drift",
         "reply-attachment-layout-drift",
+        "reply-attachment-chooser-build-unverified",
         "reply-attachment-draft-unverified",
+        "reply-composer-archive-format",
+        "reply-composer-archive-typedstream",
+        "reply-store-capacity-exhausted",
         "reply-send-already-restored-clean-verified",
         "reply-send-empty-owned-composer-closed-verified",
         "target-drift",
@@ -297,8 +309,34 @@ package struct WorkerOperationResult: Equatable, Sendable {
         "post-selection"
     ]
 
-    private static func safeDetail(_ value: String?) -> String? {
+    private static func safeDetail(_ value: String?, category: WorkerResponseCategory) -> String? {
         guard let value, value.utf8.count <= 128 else { return nil }
+        let clipboardSuffix = ":reply-attachment-clipboard-drift"
+        for prefix in ["reply-pre-return:", "reply-post-chooser:", "reply-post-return:"] where value.hasPrefix(prefix) {
+            guard category != .ack else { return nil }
+            let reason = String(value.dropFirst(prefix.count))
+            let primary = reason.hasSuffix(clipboardSuffix) ? String(reason.dropLast(clipboardSuffix.count)) : reason
+            // A verification failure cannot prove that submission was never attempted.
+            if primary == "ax-failure-verification" || primary.hasPrefix("target-drift-verification") ||
+                primary == "reply-composer-cleanup-failed" || primary == "reply-composer-possible-draft-remains" {
+                guard prefix == "reply-post-return:" else { return nil }
+            }
+            if primary.hasPrefix("reply-attachment-ownership-") {
+                let returnStarted = primary.hasPrefix("reply-attachment-ownership-return-started-") ||
+                    primary.hasPrefix("reply-attachment-ownership-after-return-")
+                guard returnStarted == (prefix == "reply-post-return:") else { return nil }
+                if prefix == "reply-pre-return:" {
+                    guard primary.hasPrefix("reply-attachment-ownership-before-paste-") else { return nil }
+                }
+            }
+            return isSafeReplyFailure(primary) ? value : nil
+        }
+        if value.hasSuffix(clipboardSuffix) {
+            guard category != .ack else { return nil }
+            let primary = String(value.dropLast(clipboardSuffix.count))
+            guard isSafeReplyFailure(primary) else { return nil }
+            return value
+        }
         guard publicDetails.contains(value) || WorkerAttachmentStatus(detail: value) != nil || isSafeTargetDriftDetail(value) || isSafeVerificationDetail(value) ||
             isSafeCustomChooserAXFailureDetail(value) || isSafeCustomChooserReactionUnavailableDetail(value) ||
             isSafeReplyAttachmentOwnershipDetail(value) || isSafeEditDiagnostic(value) ||
@@ -332,11 +370,24 @@ package struct WorkerOperationResult: Equatable, Sendable {
         return stages.contains(fields[1]) && categories.contains(fields[2])
     }
 
+    private static func isSafeReplyFailure(_ detail: String) -> Bool {
+        if isSafeReplyAttachmentOwnershipDetail(detail) { return true }
+        if detail.hasPrefix("target-drift-") && isSafeTargetDriftDetail(detail) { return true }
+        guard publicDetails.contains(detail) else { return false }
+        if ["ax-failure-preflight", "ax-failure-open", "ax-failure-post-open-safety", "ax-failure-initial-route",
+            "ax-failure-route-revalidation", "ax-failure-reply-open", "ax-failure-composer-readiness",
+            "ax-failure-cleanup", "ax-failure-verification"].contains(detail) { return true }
+        return detail.hasPrefix("reply-composer-") || ["accessibility-denied", "reply-action-unavailable", "reply-store-capacity-exhausted", "ax-failure", "deadline-expired",
+            "invalid-payload", "target-drift", "unknown-ax-value", "traversal-limit", "reply-attachment-draft-unverified",
+            "reply-attachment-layout-drift", "reply-attachment-chooser-build-unverified",
+            "reply-attachment-clipboard-drift", "reply-attachment-clipboard-not-empty"].contains(detail)
+    }
+
     private static func isSafeReplyAttachmentOwnershipDetail(_ value: String) -> Bool {
         let phases = ["before-paste", "after-paste", "before-return", "return-started", "after-return"]
         let reasons: Set<String> = ["transcript-count", "reply-transcript", "transcript-process", "main-transcript",
                                     "child-transcript-drift", "body-main-link-missing",
-                                    "main-target-missing", "main-target-process", "main-target-action-missing", "other"]
+                                    "main-target-missing", "main-target-process", "main-target-action-missing", "retained-panel", "modal-present", "field-focus", "other"]
         for phase in phases {
             let prefix = "reply-attachment-ownership-\(phase)-"
             if value.hasPrefix(prefix) { return reasons.contains(String(value.dropFirst(prefix.count))) }
@@ -798,18 +849,21 @@ package struct WorkerObservedAction {
     package let deadline: WorkerDeadline
     let isCancelled: () -> Bool
     let resolve: Resolve
+    package let stoppedBeforeDispatch: () -> Void
     let preflight: Preflight
     let verify: Verify
 
     package init(stateRoot: String,
                  deadline: WorkerDeadline,
                  isCancelled: @escaping () -> Bool = { false },
+                 stoppedBeforeDispatch: @escaping () -> Void = {},
                  resolve: @escaping Resolve,
                  preflight: @escaping Preflight,
                  verify: @escaping Verify) {
         self.stateRoot = stateRoot
         self.deadline = deadline
         self.isCancelled = isCancelled
+        self.stoppedBeforeDispatch = stoppedBeforeDispatch
         self.resolve = resolve
         self.preflight = preflight
         self.verify = verify
@@ -876,6 +930,8 @@ package enum WorkerObservedOutcome: CustomStringConvertible {
         }
     }
 }
+
+private struct NoDeliveryJournalFailure: Error {}
 
 private enum WorkerExchangeResult {
     case response(WorkerResponse)
@@ -975,13 +1031,15 @@ package struct WorkerLauncher {
                 do { op = try lease.begin(request.journal.request) }
                 catch { return .requestNotSent(String(describing: error)) }
                 guard let frame = makeWorkerFrame(operationID: op, command: request.command, deadline: request.deadline) else {
-                    try? lease.recordNoDeliveryBeforeHandoff(operationID: op)
+                    do { try lease.recordNoDeliveryBeforeHandoff(operationID: op) }
+                    catch { return .protocolViolation("no-delivery-journal-unverified") }
                     return .requestNotSent("identity-unavailable")
                 }
                 let encoded: Data
                 do { encoded = try JSONEncoder().encode(frame) }
                 catch {
-                    try? lease.recordNoDeliveryBeforeHandoff(operationID: op)
+                    do { try lease.recordNoDeliveryBeforeHandoff(operationID: op) }
+                    catch { return .protocolViolation("no-delivery-journal-unverified") }
                     return .requestNotSent(String(describing: error))
                 }
                 return launchOutcome(from: exchange(request: request, frame: frame, encoded: encoded, lease: lease, preparedOperationID: op))
@@ -989,6 +1047,15 @@ package struct WorkerLauncher {
         } catch AppleAutomationJournal.Error.lockTimedOut {
             return .timedOut
         }
+    }
+
+    static func observedBeginFailure(_ error: Error, lease: AppleAutomationJournal.JournalLease) -> WorkerObservedOutcome {
+        // Publication can precede a failed directory sync. Only a confirmed
+        // empty journal permits reclaiming the staged file.
+        guard let snapshot = try? lease.loadSnapshot(), snapshot.pending == nil else {
+            return .protocolViolation("no-delivery-journal-unverified")
+        }
+        return .requestNotSent(String(describing: error))
     }
 
     package func launchObserved(_ action: WorkerObservedAction) throws -> WorkerObservedOutcome {
@@ -1032,29 +1099,36 @@ package struct WorkerLauncher {
                 case .requiresMutation:
                     break
                 }
-                if let outcome = cancelledOrExpired() { return outcome }
+                if let outcome = cancelledOrExpired() {
+                    action.stoppedBeforeDispatch()
+                    return outcome
+                }
                 let op: UUID
                 do { op = try lease.begin(resolved.journalRequest) }
-                catch { return .requestNotSent(String(describing: error)) }
+                catch { return Self.observedBeginFailure(error, lease: lease) }
                 guard let frame = makeWorkerFrame(operationID: op, command: resolved.command, deadline: action.deadline) else {
-                    try? lease.recordNoDeliveryBeforeHandoff(operationID: op)
+                    do { try lease.recordNoDeliveryBeforeHandoff(operationID: op) }
+                    catch { return .protocolViolation("no-delivery-journal-unverified") }
                     return .requestNotSent("identity-unavailable")
                 }
                 let encoded: Data
                 do { encoded = try JSONEncoder().encode(frame) }
                 catch {
-                    try? lease.recordNoDeliveryBeforeHandoff(operationID: op)
+                    do { try lease.recordNoDeliveryBeforeHandoff(operationID: op) }
+                    catch { return .protocolViolation("no-delivery-journal-unverified") }
                     return .requestNotSent(String(describing: error))
                 }
                 if let outcome = cancelledOrExpired() {
-                    try? lease.recordNoDeliveryBeforeHandoff(operationID: op)
+                    do { try lease.recordNoDeliveryBeforeHandoff(operationID: op) }
+                    catch { return .protocolViolation("no-delivery-journal-unverified") }
+                    action.stoppedBeforeDispatch()
                     return outcome
                 }
                 let request = WorkerLaunchRequest(command: resolved.command,
                                                   deadline: action.deadline,
                                                   journal: WorkerJournalBinding(root: action.stateRoot, request: resolved.journalRequest))
                 switch exchange(request: request, frame: frame, encoded: encoded, lease: lease,
-                                preparedOperationID: op, isCancelled: action.isCancelled) {
+                                preparedOperationID: op, isCancelled: action.isCancelled, stoppedBeforeDispatch: action.stoppedBeforeDispatch) {
                 case .response(let response):
                     if let outcome = cancelledOrExpired() { return outcome }
                     let verification: String?
@@ -1123,16 +1197,27 @@ package struct WorkerLauncher {
 
     private func exchange(request: WorkerLaunchRequest, frame: WorkerRequest, encoded: Data,
                           lease: AppleAutomationJournal.JournalLease, preparedOperationID: UUID,
-                          isCancelled: () -> Bool = { false }) -> WorkerExchangeResult {
+                          isCancelled: () -> Bool = { false }, stoppedBeforeDispatch: () -> Void = {}) -> WorkerExchangeResult {
         exchangeFrame(frame, encoded: encoded, isCancelled: isCancelled, beforeSend: {
-            try lease.markUncertainAfterHandoff(operationID: preparedOperationID)
+            // Startup can outlast the deadline or a cancellation request. At
+            // this boundary the child has received no bytes and the lease is
+            // still prepared. Resolve it durably before releasing its copy.
+            let cancelled = isCancelled()
+            if cancelled || frame.deadline.expired {
+                do { try lease.recordNoDeliveryBeforeHandoff(operationID: preparedOperationID) }
+                catch { throw NoDeliveryJournalFailure() }
+                stoppedBeforeDispatch()
+                throw cancelled ? WorkerProtocolError.cancelled : WorkerProtocolError.deadlineExpired
+            }
+            do { try lease.markUncertainAfterHandoff(operationID: preparedOperationID) }
+            catch { throw NoDeliveryJournalFailure() }
         }, validateBinding: {
             mutateJournalBeforeAckValidation?(request.journal.root)
             let pending = try lease.loadSnapshot().pending
             return pending?.operationID == frame.operationID && pending?.phase == .uncertainAfterHandoff &&
                 pending?.matches(request.journal.request) == true
         }, spawnFailed: {
-            try? lease.recordNoDeliveryBeforeHandoff(operationID: preparedOperationID)
+            try lease.recordNoDeliveryBeforeHandoff(operationID: preparedOperationID)
         })
     }
 
@@ -1171,7 +1256,7 @@ package struct WorkerLauncher {
 
     private func exchangeFrame(_ frame: WorkerRequest, encoded: Data, isCancelled: () -> Bool,
                                beforeSend: () throws -> Void, validateBinding: () throws -> Bool,
-                               spawnFailed: () -> Void) -> WorkerExchangeResult {
+                               spawnFailed: () throws -> Void) -> WorkerExchangeResult {
         var owned = Set<Int32>()
         func keep(_ fd: Int32) -> Int32 { owned.insert(fd); return fd }
         func closeOwned(_ fd: Int32) { if owned.remove(fd) != nil { try? io.close(fd) } }
@@ -1246,6 +1331,14 @@ package struct WorkerLauncher {
             }
             guard response.category == .ack else { return .childRefusedOrFailed(response.failureReason) }
             return .response(response)
+        } catch where pid == 0 {
+            cleanup(killChild: false)
+            do { try spawnFailed() }
+            catch { return .protocolViolation("no-delivery-journal-unverified") }
+            return .spawnOrSetupFailedBeforeRequest(String(describing: error))
+        } catch is NoDeliveryJournalFailure {
+            cleanup(killChild: true)
+            return .protocolViolation("no-delivery-journal-unverified")
         } catch WorkerProtocolError.cancelled {
             cleanup(killChild: true)
             return .cancelled
@@ -1262,9 +1355,8 @@ package struct WorkerLauncher {
             cleanup(killChild: true)
             return frame.deadline.expired ? .timedOut : .childRefusedOrFailed("truncated-frame")
         } catch {
-            if pid == 0 { spawnFailed() }
             cleanup(killChild: true)
-            return pid == 0 ? .spawnOrSetupFailedBeforeRequest(String(describing: error)) : .childRefusedOrFailed(String(describing: error))
+            return .childRefusedOrFailed(String(describing: error))
         }
     }
 

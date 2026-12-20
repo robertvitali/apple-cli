@@ -9,8 +9,151 @@ import AppleKit
 struct ReplyDBProofTests {
     private let friendBook = AddressBook(contacts: ["12125550100": "Friend Name"])
 
+    @Test func replyProofPreservesAttachmentIdentityWithoutProjectingFilenames() throws {
+        let fx = try ChatFixture()
+        try fx.addThreadOriginatorColumns()
+        try fx.insertMessage(rowid: 70, guid: "reply-target", text: "saved child", chatRowid: 3)
+        try fx.exec("INSERT INTO message_attachment_join VALUES(70,10)")
+        var db = try makeDB(fx)
+        let (_, normal) = try db.exactGet(chat: .rowid(3), message: .rowid(70))
+        let (_, proof) = try db.exactGet(chat: .rowid(3), message: .rowid(70),
+                                         forNativeAction: true, replyProof: true)
+        let stored = try #require(normal.attachments.first)
+        let bound = try #require(proof.attachments.first)
+        #expect(stored.filename != nil && stored.guid != nil)
+        #expect(bound.rowid == stored.rowid && bound.guid == stored.guid)
+        #expect(bound.filename == nil && bound.path == nil)
+    }
+
     private func makeDB(_ fx: ChatFixture) throws -> ChatDB {
         try ChatDB(path: fx.path, book: friendBook, copyToTemp: false, homeDirectoryForTilde: fx.homePath)
+    }
+
+    @Test(arguments: [false, true], [MessagesNativeTargetLookup.GUIDTable.chat, .message])
+    func replyGUIDLookupSkipsUnrelatedNumericOwners(textAffinity: Bool, table: MessagesNativeTargetLookup.GUIDTable) throws {
+        var connection: OpaquePointer?
+        try #require(sqlite3_open(":memory:", &connection) == SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        try #require(sqlite3_exec(connection, """
+            CREATE TABLE \(table.rawValue)(guid \(textAffinity ? "TEXT COLLATE NOCASE" : ""));
+            CREATE INDEX message_guid ON \(table.rawValue)(guid COLLATE BINARY);
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<8192)
+                INSERT INTO \(table.rawValue) SELECT \(textAffinity ? "printf('%d-noise', i)" : "i") FROM ids;
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<4096)
+                INSERT INTO \(table.rawValue) SELECT 1.500000000001 FROM ids;
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<8192)
+                INSERT INTO \(table.rawValue) SELECT 9000000000000000000 + i FROM ids;
+            INSERT INTO \(table.rawValue) VALUES ('1.5'), ('9000000000000000000');
+            INSERT INTO \(table.rawValue) VALUES ('0123-abcd'), ('8192'), ('65536.5'), (65536.5);
+            """, nil, nil, nil) == SQLITE_OK)
+        for (guid, owners) in [("1.5", textAffinity ? 1 : 0), ("9000000000000000000", textAffinity ? 1 : 0),
+                               ("0123-abcd", 1), ("9876-absent", 0), ("9001", 0),
+                               ("8192", textAffinity ? 1 : 2), ("65536.5", 2), ("8191.25", 0), ("0.0", 0)] {
+            let sql = "SELECT rowid FROM \(table.rawValue) WHERE \(MessagesNativeTargetLookup.guidBytesPredicate(for: guid, in: table)) LIMIT 2"
+            var statement: OpaquePointer?
+            try #require(sqlite3_prepare_v2(connection, sql, -1, &statement, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            try #require(sqlite3_bind_text(statement, 1, guid, -1, transient) == SQLITE_OK)
+            let bound = Data(guid.utf8).withUnsafeBytes {
+                sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32($0.count), transient)
+            }
+            try #require(bound == SQLITE_OK)
+            for _ in 0..<owners { try #require(sqlite3_step(statement) == SQLITE_ROW) }
+            try #require(sqlite3_step(statement) == SQLITE_DONE)
+            #expect(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0) < 1000)
+        }
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func replyStoredTextDistinguishesMalformedUTF16FromReplacement(_ order: ChatFixture.UTF16Encoding) throws {
+        let little = order == .littleEndian
+        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(
+            probe: .blob(Data(little ? [0x41, 0x00] : [0x00, 0x41])))
+        for bytes: [UInt8] in [[0x41], little ? [0x00, 0xD8] : [0xD8, 0x00],
+                               little ? [0x00, 0xDC] : [0xDC, 0x00]] {
+            #expect(throws: SQLiteReadTransaction.Failure.invalidText) {
+                try encoding.exactText(.blob(Data(bytes)))
+            }
+        }
+        let replacement = Data(little ? [0xFD, 0xFF] : [0xFF, 0xFD])
+        #expect(try encoding.exactText(.blob(replacement)) == "�")
+    }
+
+    @Test(arguments: ["UTF-8", "UTF-16le", "UTF-16be"])
+    func replyReceiptRejectsBothPhysicalAndUTF8BlobOwners(_ encoding: String) throws {
+        let fixture = try ChatFixture()
+        let path = URL(fileURLWithPath: fixture.homePath).appendingPathComponent("encoded.sqlite").path
+        var writer: OpaquePointer?
+        try #require(sqlite3_open(path, &writer) == SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        func execute(_ sql: String) throws {
+            try #require(sqlite3_exec(writer, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        try execute("""
+            PRAGMA encoding='\(encoding)';
+            CREATE TABLE message(guid TEXT, service TEXT DEFAULT 'iMessage');
+            CREATE UNIQUE INDEX message_guid ON message(guid);
+            CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+            INSERT INTO message(rowid, guid) VALUES(6, 'réply');
+            INSERT INTO chat_message_join VALUES(3, 6);
+            """)
+        func verify(_ expected: Bool, guid: String = "réply") throws {
+            let direct = try ChatDB(path: path, book: AddressBook(), copyToTemp: false, homeDirectoryForTilde: fixture.homePath)
+            #expect(try direct.exactReplyResultBelongsToChat(messageRowid: 6, guid: guid, chatRowid: 3) == expected)
+            try SQLiteReader.withBoundedReadTransaction(path: path, limits: .init(timeout: 1, rows: 50, bytes: 8192, valueBytes: 1024), isCancelled: { false }) { scope in
+                let db = ChatDB(replyRead: scope, location: .init(path: path, home: fixture.homePath), book: AddressBook())
+                let belongs = try db.exactReplyResultBelongsToChat(messageRowid: 6, guid: guid, chatRowid: 3)
+                #expect(belongs == expected)
+            }
+        }
+        try verify(true)
+        try execute("UPDATE message SET service='SMS' WHERE rowid=6")
+        try verify(false)
+        try execute("UPDATE message SET service=CAST('iMessage' AS BLOB) WHERE rowid=6")
+        try verify(false)
+        try execute("UPDATE message SET service='iMessage' WHERE rowid=6")
+        try execute("INSERT INTO message(rowid, guid) VALUES(7, X'72c3a9706c79')")
+        try verify(false)
+        try execute("UPDATE message SET guid = CAST('réply' AS BLOB) WHERE rowid=7")
+        try verify(false)
+        try execute("UPDATE message SET guid = X'72c3a9706c7900' WHERE rowid=7")
+        try verify(true)
+        try execute("UPDATE message SET guid='réply' || char(0) || 'suffix' WHERE rowid=6")
+        try verify(false, guid: "réply\0suffix")
+        try execute("UPDATE message SET guid='réply' WHERE rowid=6")
+        try verify(true)
+    }
+
+    @Test(arguments: ["123", "-123", "1.5", "0.0", "1e-300", "1e999", "-1e999",
+                      "1.23*2.34", "-1.23*2.34", "5e-324", "1.7976931348623157e308"])
+    func numericStorageCannotHideACompetingReplyGUID(_ expression: String) throws {
+        let fx = try ChatFixture()
+        // An untyped column preserves the native storage class of each insert.
+        try fx.exec("""
+            ALTER TABLE message RENAME COLUMN guid TO original_guid;
+            ALTER TABLE message ADD COLUMN guid;
+            UPDATE message SET guid=CAST(\(expression) AS TEXT) WHERE ROWID=6;
+            """)
+        let stored = try SQLiteReader(path: fx.path).rows("SELECT guid FROM message WHERE ROWID=6")
+        let guid = try #require(stored.first?.text("guid"))
+        #expect(try makeDB(fx).exactReplyResultBelongsToChat(messageRowid: 6, guid: guid, chatRowid: 3))
+        try fx.exec("INSERT INTO message(ROWID,guid) VALUES(9001, \(expression))")
+        #expect(try !makeDB(fx).exactReplyResultBelongsToChat(messageRowid: 6, guid: guid, chatRowid: 3))
+    }
+
+    @Test func replyReceiptRequiresExactBytesAndTextStorageForItsSoleOwner() throws {
+        let fx = try ChatFixture()
+        try fx.exec("""
+            UPDATE message SET guid='prefix' WHERE ROWID=6;
+            INSERT INTO message(ROWID, guid) VALUES (9000, 'prefix' || char(0) || 'suffix');
+            """)
+        #expect(try makeDB(fx).exactReplyResultBelongsToChat(messageRowid: 6, guid: "prefix", chatRowid: 3))
+        for guid in ["prefix\0suffix", "missing", ""] {
+            #expect(try !makeDB(fx).exactReplyResultBelongsToChat(messageRowid: 6, guid: guid, chatRowid: 3))
+        }
+        try fx.exec("UPDATE message SET guid=CAST(guid AS BLOB) WHERE ROWID=6")
+        #expect(try !makeDB(fx).exactReplyResultBelongsToChat(messageRowid: 6, guid: "prefix", chatRowid: 3))
     }
 
     @Test(arguments: [
@@ -519,7 +662,7 @@ struct ReplyDBProofTests {
                                             message_guid: "reply-root", native_part: 2, part_guid: nil,
                                             participants: ["+12125550100"], isGroup: false, is_from_me: false,
                                             thread_root: .init(message_rowid: 60, message_guid: "reply-root", native_part: 2,
-                                                               part_guid: nil, is_from_me: false),
+                                                               part_guid: nil, is_from_me: false, nestedPart: nil),
                                             thread_originator: .init(available: true, reason: "no-linkage",
                                                                      message_guid: nil, raw_part: nil, native_part: nil))
         let originator = ChatDB.ExactThreadOriginator(available: true, reason: "available",
@@ -606,7 +749,7 @@ struct ReplyDBProofTests {
         }
     }
 
-    @Test(arguments: ["sent", "pending", "failed", "unknown", "second-outgoing"])
+    @Test(arguments: ["sent", "pending", "failed", "unknown", "second-outgoing", "child-originator"])
     func nestedRootAttachmentProofPreservesSendStateAndAmbiguity(scenario: String) throws {
         let fx = try replyFixture()
         try fx.setThreadOriginator(rowid: 61, guidSQL: "'reply-root'", partSQL: "'2:0'")
@@ -617,7 +760,7 @@ struct ReplyDBProofTests {
         let target = try db.exactReplyTarget(chat: .rowid(3), message: .rowid(61), allowingNested: true)
         let highwater = try db.exactReplyHighwater(chatRowid: 3)
         try insertAttachmentReplyResult(fx, rowid: highwater + 1, guid: "nested-attachment", textSQL: "NULL", chatRowid: 3,
-                                        parentGUID: "reply-root", parentPart: "2:0:4", attachmentRowid: 401,
+                                        parentGUID: scenario == "child-originator" ? target.message_guid : "reply-root", parentPart: "2:0:4", attachmentRowid: 401,
                                         attachmentGUID: "nested-file", filename: url.path, totalBytesSQL: String(bytes.count))
         let sent = scenario == "pending" ? "0" : scenario == "unknown" ? "NULL" : "1"
         let error = scenario == "failed" ? "1" : "0"
@@ -630,7 +773,7 @@ struct ReplyDBProofTests {
         let scan = try db.exactReplyRows(chatRowid: 3, afterHighwater: highwater)
         let strict = try db.exactReplyAttachmentCorrespondence(scan: scan, target: target,
                                                                expectedAttachmentSHA256: sha256(bytes), expectedAttachmentSize: bytes.count)
-        #expect(strict.reason == "matching-row-wrong-parent")
+        if scenario != "child-originator" { #expect(strict.reason == "matching-row-wrong-parent") }
         let root = try db.exactReplyThreadRootAttachmentCorrespondence(scan: scan, target: target,
                                                                        expectedAttachmentSHA256: sha256(bytes), expectedAttachmentSize: bytes.count)
         switch scenario {
@@ -638,6 +781,7 @@ struct ReplyDBProofTests {
             #expect(root.status == "verified")
             #expect(root.parent_message_guid == "reply-root")
             #expect(root.attachment_sha256 == sha256(bytes))
+        case "child-originator": #expect(root.reason == "matching-row-wrong-parent")
         case "pending": #expect(root.status == "waiting")
         case "failed": #expect(root.reason == "matching-row-send-failed")
         case "unknown": #expect(root.reason == "matching-row-send-state-unavailable")
@@ -716,6 +860,41 @@ struct ReplyDBProofTests {
         #expect(proof.attachment_filename == "~/Library/Messages/Attachments/zz/apple-cli-reply.bin")
         #expect(proof.attachment_sha256 == sha256(bytes))
         #expect(proof.attachment_size == bytes.count)
+    }
+
+    private static func sharedFile(_ fx: ChatFixture, _ mark: Int64, _ bytes: Data) throws {
+        try insertAttachmentReplyResult(fx, rowid: mark + 1, guid: "fresh-reply", textSQL: "NULL",
+            chatRowid: 3, parentGUID: "reply-root", parentPart: "2", attachmentRowid: 900,
+            attachmentGUID: "shared-file", filename: "~/Library/Messages/Attachments/zz/a.bin",
+            totalBytesSQL: String(bytes.count))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func fileReceiptRefusesMalformedStoredFilename(encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try replyFixture(encoding: encoding)
+        let filename = "~/Library/Messages/Attachments/zz/file�.bin"
+        let bytes = Data("file".utf8)
+        try bytes.write(to: URL(fileURLWithPath: fx.homePath + String(filename.dropFirst())))
+        var db = try makeDB(fx)
+        let target = try db.exactReplyTarget(chat: .rowid(3), message: .rowid(60), partIndex: 2)
+        let highwater = try db.exactReplyHighwater(chatRowid: 3)
+        try insertAttachmentReplyResult(fx, rowid: highwater + 1, guid: "new-file", textSQL: "NULL", chatRowid: 3,
+                                        parentGUID: "reply-root", parentPart: "2", attachmentRowid: 401,
+                                        attachmentGUID: "file-guid", filename: filename, totalBytesSQL: String(bytes.count))
+        for malformed in [false, true] {
+            if malformed {
+                let units = filename.utf16.map { unit -> String in
+                    let value: UInt16 = unit == 0xfffd ? 0xd800 : unit
+                    return String(format: "%04x", encoding == .littleEndian ? value.byteSwapped : value)
+                }.joined()
+                try fx.exec("UPDATE attachment SET filename=CAST(X'\(units)' AS TEXT) WHERE ROWID=401")
+            }
+            db = try makeDB(fx)
+            let result = try db.exactReplyAttachmentCorrespondence(chatRowid: 3, afterHighwater: highwater,
+                target: target, expectedAttachmentSHA256: sha256(bytes), expectedAttachmentSize: bytes.count)
+            #expect(result.status == (malformed ? "uncertain" : "verified"))
+            if malformed { #expect(result.reason == "malformed-attachment-row") }
+        }
     }
 
     @Test(arguments: [false, true])
@@ -816,6 +995,18 @@ struct ReplyDBProofTests {
                                                 attachmentGUID: "a510", filename: "~/Library/Messages/Attachments/zz/a.bin",
                                                 totalBytesSQL: "'abc'")
             }, "malformed-attachment-row"),
+            ("shared-attachment-owner", { (fx: ChatFixture, highwater: Int64, _: URL, bytes: Data) throws in
+                try Self.sharedFile(fx, highwater, bytes)
+                try fx.exec("INSERT INTO message_attachment_join VALUES(5,900)")
+            }, "ambiguous-attachment-ownership"),
+            ("duplicate-guid-owner", { (fx: ChatFixture, highwater: Int64, _: URL, bytes: Data) throws in
+                try Self.sharedFile(fx, highwater, bytes)
+                try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(901,'shared-file')")
+            }, "ambiguous-attachment-ownership"),
+            ("blob-guid-owner", { (fx: ChatFixture, highwater: Int64, _: URL, bytes: Data) throws in
+                try Self.sharedFile(fx, highwater, bytes)
+                try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(901,CAST('shared-file' AS BLOB))")
+            }, "ambiguous-attachment-ownership"),
             ("raw-dotdot-normalizes-inside-root", { (fx: ChatFixture, highwater: Int64, _: URL, bytes: Data) throws in
                 try insertAttachmentReplyResult(fx, rowid: highwater + 1, guid: "raw-dotdot", textSQL: "NULL", chatRowid: 3,
                                                 parentGUID: "reply-root", parentPart: "2", attachmentRowid: 511,
@@ -941,7 +1132,8 @@ struct ReplyDBProofTests {
         }
     }
 
-    @Test func attachmentReplyProofChecksCancellationDuringContentRead() throws {
+    @Test(arguments: [WorkerProtocolError.cancelled, .deadlineExpired])
+    func attachmentReplyProofStopsBetweenChunks(_ failure: WorkerProtocolError) throws {
         let fx = try replyFixture()
         var db = try makeDB(fx)
         let target = try db.exactReplyTarget(chat: .rowid(3), message: .rowid(60), partIndex: 2)
@@ -954,12 +1146,12 @@ struct ReplyDBProofTests {
                                         filename: path.path, totalBytesSQL: String(bytes.count))
         db = try makeDB(fx)
         var checkpoints = 0
-        #expect(throws: WorkerProtocolError.cancelled) {
+        #expect(throws: failure) {
             _ = try db.exactReplyAttachmentCorrespondence(chatRowid: 3, afterHighwater: highwater, target: target,
                                                           expectedAttachmentSHA256: sha256(bytes), expectedAttachmentSize: bytes.count,
                                                           checkpoint: {
                                                               checkpoints += 1
-                                                              if checkpoints == 5 { throw WorkerProtocolError.cancelled }
+                                                              if checkpoints == 5 { throw failure }
                                                           })
         }
         #expect(checkpoints == 5)
@@ -1024,8 +1216,8 @@ struct ReplyDBProofTests {
 
 }
 
-private func replyFixture() throws -> ChatFixture {
-    let fx = try ChatFixture()
+private func replyFixture(encoding: ChatFixture.UTF16Encoding? = nil) throws -> ChatFixture {
+    let fx = try ChatFixture(utf16Encoding: encoding)
     try fx.addThreadOriginatorColumns()
     try fx.exec("ALTER TABLE message ADD COLUMN is_sent INTEGER DEFAULT 1;")
     let text = "Root text"
@@ -1144,6 +1336,11 @@ private func insertAttachmentReplyResult(_ fx: ChatFixture, rowid: Int64, guid: 
         VALUES (\(attachmentRowid),\(sqlString(attachmentGUID)),\(sqlString(filename)),'application/octet-stream','public.data','reply.bin',\(totalBytesSQL),0,0);
         INSERT INTO message_attachment_join VALUES (\(rowid),\(attachmentRowid));
         """)
+    let range = NSRange(location: 0, length: 1)
+    let archive = nativeReplyArchive("\u{fffc}", [(replyNativePartKey, NSNumber(value: 0), range),
+        (NSAttributedString.Key("__kIMFileTransferGUIDAttributeName"), attachmentGUID, range)])
+    let hex = archive.map { String(format: "%02x", $0) }.joined()
+    try fx.exec("UPDATE message SET attributedBody=X'\(hex)' WHERE ROWID=\(rowid)")
 }
 
 private func weakenMessageAttachmentJoinAffinity(_ fx: ChatFixture) throws {

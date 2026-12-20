@@ -75,6 +75,12 @@ public enum NativeMessageParts {
             displayed?.utf8.starts(with: prefix.utf8) == true && text?.utf8.starts(with: prefix.utf8) == true
         }
 
+        func textForActionPart(_ index: Int) -> String? {
+            guard let text, let part = uniqueActionPart(requested: index), let span = part.utf16Ranges.first,
+                  let range = Range(NSRange(location: span.location, length: span.length), in: text) else { return nil }
+            return String(text[range])
+        }
+
         /// Uses the strict decoded archive, independent of the displayed message text.
         func uniqueActionPart(requested: Int?) -> NativePart? {
             guard nativePartsAvailable, let parts = nativeParts, let text else { return nil }
@@ -204,6 +210,56 @@ public enum NativeMessageParts {
         }
     }
 
+    // One common NSAttributedString encoding has a single NSString and a
+    // whole-body run whose only attribute is the integer message-part index 0.
+    // Match its complete class table and dictionary, including all terminators.
+    private static let singlePartHeader = Data(base64Encoded:
+        "BAtzdHJlYW10eXBlZIHoA4QBQISEhBJOU0F0dHJpYnV0ZWRTdHJpbmcAhIQITlNPYmplY3QAhZKEhIQITlNTdHJpbmcBlIQBKw==")!
+    private static let singlePartDictionary = Data(base64Encoded:
+        "koSEhAxOU0RpY3Rpb25hcnkAlIQBaQGShJaWHV9fa0lNTWVzc2FnZVBhcnRBdHRyaWJ1dGVOYW1lhpKEhIQITlNOdW1iZXIAhIQHTlNWYWx1ZQCUhAEqhJmZAIaGhg==")!
+    private static let singlePartRun = Data([0x86, 0x84, 0x02, 0x69, 0x49, 0x01])
+
+    private static func singlePartText(_ data: Data) -> String? {
+        guard data.count > singlePartHeader.count + singlePartRun.count + singlePartDictionary.count + 2,
+              data.count <= Limits.default.maxBlobBytes else { return nil }
+        var index = data.startIndex + singlePartHeader.count
+        let end = data.endIndex - singlePartDictionary.count
+        guard data[..<index] == singlePartHeader, data[end...] == singlePartDictionary else { return nil }
+
+        // Larger or differently encoded counts are left to the general reader.
+        func shortCount() -> Int? {
+            guard index < end else { return nil }
+            let tag = data[index]
+            index += 1
+            if tag < 0x80 { return Int(tag) }
+            guard tag == 0x81, end - index >= 2 else { return nil }
+            let count = Int(data[index]) | (Int(data[index + 1]) << 8)
+            index += 2
+            return count
+        }
+        guard let size = shortCount(), size > 0, size <= end - index else { return nil }
+        let range = index..<(index + size)
+        index = range.upperBound
+        guard singlePartRun.count <= end - index,
+              data[index..<(index + singlePartRun.count)] == singlePartRun else { return nil }
+        index += singlePartRun.count
+        guard let units = shortCount(), index == end,
+              let text = String(data: data[range], encoding: .utf8),
+              text.utf8.elementsEqual(data[range]), text.utf16.count == units else { return nil }
+        return text
+    }
+
+    static func structurallyVerifiedText(_ data: Data) -> String? {
+        singlePartText(data) ?? structurallyVerifiedText(data, limits: .default)
+    }
+
+    static func structurallyVerifiedText(_ data: Data, limits: Limits) -> String? {
+        guard data.count <= limits.maxBlobBytes else { return nil }
+        var reader = Reader(bytes: Array(data), limits: limits, collectMentions: false,
+                            requireExactText: true, validatingDisplayedText: true)
+        return try? reader.readAttributedBody().text
+    }
+
     /// Internal strict observation for persisted-transition verification.
     /// Ordinary reads keep their existing optional metadata behavior.
     static func decodeWithAttributes(_ data: Data, limits: Limits = .default) -> AttributeDecoded {
@@ -227,6 +283,7 @@ public enum NativeMessageParts {
         let limits: Limits
         let collectMentions: Bool
         let requireExactText: Bool
+        var validatingDisplayedText = false
         var collectAttributes = false
         var attributeRuns: [AttributeRun] = []
         var remainingAttributeBytes = 4 * 1_024 * 1_024
@@ -238,7 +295,7 @@ public enum NativeMessageParts {
         var typedGroups = 0
         var totalDictEntries = 0
 
-        mutating func decodeAttributedString() throws -> Decoded {
+        private mutating func readRootString() throws -> (text: String, slot: Int) {
             try consumeHeader()
             let version = try readUnsignedInteger()
             guard version == 1000 else { throw DecodeError.fail(.unsupported, "unsupported-version") }
@@ -262,6 +319,11 @@ public enum NativeMessageParts {
                 throw DecodeError.fail(.corrupt, "text-too-large")
             }
 
+            return (text, rootSlot)
+        }
+
+        mutating func readAttributedBody() throws -> (text: String, runs: [(Int, UTF16Range, String?)]) {
+            let (text, rootSlot) = try readRootString()
             let runs = try readRuns(textUTF16Length: text.utf16.count)
             if collectAttributes {
                 let units = Array(text.utf16)
@@ -279,6 +341,11 @@ public enum NativeMessageParts {
             guard cursor == bytes.count else { throw DecodeError.fail(.corrupt, "trailing-bytes") }
 
             slots[rootSlot] = .value(.skipped)
+            return (text, runs)
+        }
+
+        mutating func decodeAttributedString() throws -> Decoded {
+            let (text, runs) = try readAttributedBody()
             let parts = try collapse(runs)
             return Decoded(text: text,
                            status: parts.isEmpty ? .noNativeKeys : .decoded,
@@ -422,27 +489,32 @@ public enum NativeMessageParts {
             try expectByte(0x84)
             let classSlot = try readClassDescriptor(depth: depth + 1)
             let chain = try classChainNames(from: classSlot)
+            let supportedChain = try classChainVersionsAreExpected(from: classSlot) ? chain : []
             let value: Value
-            if try chainMatches(classSlot, ["NSMutableString", "NSString", "NSObject"]) ||
-                (try chainMatches(classSlot, ["NSString", "NSObject"])) {
+            if supportedChain == ["NSMutableString", "NSString", "NSObject"] || supportedChain == ["NSString", "NSObject"] {
                 try expectTypeGroup("+")
                 value = try readInlineUTF8StringValue()
                 try expectByte(0x86)
-            } else if try chainMatchesAny(classSlot, [["NSDictionary", "NSObject"],
-                                                       ["NSMutableDictionary", "NSDictionary", "NSObject"]]) {
+            } else if supportedChain == ["NSDictionary", "NSObject"] || supportedChain == ["NSMutableDictionary", "NSDictionary", "NSObject"] {
                 value = .dictionary(try readDictionaryPayload(depth: depth + 1))
                 try expectByte(0x86)
-            } else if try chainMatches(classSlot, ["NSNumber", "NSValue", "NSObject"]) {
-                value = .int(try readNSNumberInteger())
+            } else if supportedChain == ["NSNumber", "NSValue", "NSObject"] {
+                value = try readNumber()
                 try expectByte(0x86)
-            } else if try chainMatches(classSlot, ["NSURL", "NSObject"]) {
+            } else if validatingDisplayedText, (supportedChain == ["NSArray", "NSObject"] || supportedChain == ["NSMutableArray", "NSArray", "NSObject"]) {
+                try expectTypeGroup("i")
+                let count = try readUnsignedInteger()
+                guard count <= limits.maxDictEntries else { throw DecodeError.fail(.corrupt, "array-entry-limit") }
+                for _ in 0..<count { _ = try readObjectValue(depth: depth + 1) }
+                value = .skipped
+                try expectByte(0x86)
+            } else if supportedChain == ["NSURL", "NSObject"] {
                 try expectTypeGroup("c")
                 let discriminator = try readUnsignedInteger()
                 let nested = try readObjectValue(depth: depth + 1)
                 try expectByte(0x86)
                 value = collectAttributes ? .exact(.url(discriminator, try exactValue(nested))) : .skipped
-            } else if try chainMatchesAny(classSlot, [["NSData", "NSObject"],
-                                                       ["NSMutableData", "NSData", "NSObject"]]) {
+            } else if supportedChain == ["NSData", "NSObject"] || supportedChain == ["NSMutableData", "NSData", "NSObject"] {
                 // Opaque attribute metadata carries raw bytes, not object slots.
                 // Consume only its exact declared byte array; never unarchive it
                 // or permit it to supply a native part index or attachment GUID.
@@ -553,9 +625,17 @@ public enum NativeMessageParts {
             return attrs
         }
 
-        private mutating func readNSNumberInteger() throws -> Int {
+        private mutating func readNumber() throws -> Value {
             try expectTypeGroup("*")
             let declared = try readCStringPointer()
+            if validatingDisplayedText, declared == "c" {
+                // An archived signed char is exactly one byte, including marker-valued bytes.
+                // It may carry unrelated metadata but cannot supply a native part index.
+                try expectTypeGroup("c")
+                guard cursor < bytes.count else { throw DecodeError.fail(.corrupt, "truncated-char") }
+                cursor += 1
+                return .skipped
+            }
             guard ["q", "i", "s"].contains(declared) else {
                 throw DecodeError.fail(.unsupported, "unsupported-number-type")
             }
@@ -567,7 +647,7 @@ public enum NativeMessageParts {
             case "q": break
             default: throw DecodeError.fail(.unsupported, "unsupported-number-type")
             }
-            return value
+            return .int(value)
         }
 
         private mutating func readClassDescriptor(depth: Int) throws -> Int {
@@ -600,16 +680,6 @@ public enum NativeMessageParts {
             guard allowed.contains(names), try classChainVersionsAreExpected(from: slot) else {
                 throw DecodeError.fail(.unsupported, reason)
             }
-        }
-
-        private func chainMatches(_ slot: Int, _ expected: [String]) throws -> Bool {
-            try classChainNames(from: slot) == expected && classChainVersionsAreExpected(from: slot)
-        }
-
-        private func chainMatchesAny(_ slot: Int, _ expected: [[String]]) throws -> Bool {
-            let names = try classChainNames(from: slot)
-            guard expected.contains(names) else { return false }
-            return try classChainVersionsAreExpected(from: slot)
         }
 
         private func classChainNames(from slot: Int) throws -> [String] {

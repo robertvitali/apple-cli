@@ -32,7 +32,8 @@ let package = Package(
 
         // Per-domain command trees, composed and maintained together on main.
         .target(name: "EventJournal", linkerSettings: [.linkedLibrary("sqlite3")]),
-        .target(name: "MessagesKit", dependencies: ["AppleKit", argparse, "EventJournal"]),
+        .target(name: "ReplyChooserKeys"),
+        .target(name: "MessagesKit", dependencies: ["AppleKit", argparse, "EventJournal", "ReplyChooserKeys"]),
         .target(name: "MailKit", dependencies: ["AppleKit", argparse]),
         .target(name: "ContactsKit", dependencies: ["AppleKit", argparse]),
         .target(name: "NotesKit", dependencies: ["AppleKit", argparse]),

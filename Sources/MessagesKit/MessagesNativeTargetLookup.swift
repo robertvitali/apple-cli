@@ -40,11 +40,12 @@ enum MessagesNativeTargetLookup {
 
     // A text lookup can miss a second owner stored as a BLOB. Numeric storage
     // can share bytes only with a numeric spelling, e.g. "123" or "1.5".
-    static func guidOwnerQuery(for guid: String, in table: GUIDTable) -> String {
-        let bind = "?1"
+    static func guidOwnerQuery(for guid: String, in table: GUIDTable, parameter: Int = 1) -> String {
+        let bind = "?\(parameter)"
+        let blob = "?\(parameter + 1)"
         // The first BLOB uses the store's encoding, the second uses the CLI's UTF-8 bytes.
-        let exactKeys = "guid COLLATE BINARY IN (?1, CAST(?1 AS BLOB), ?2)"
-        let exactBytes = "(CAST(guid AS BLOB) = CAST(?1 AS BLOB) OR guid = ?2)"
+        let exactKeys = "guid COLLATE BINARY IN (\(bind), CAST(\(bind) AS BLOB), \(blob))"
+        let exactBytes = "(CAST(guid AS BLOB) = CAST(\(bind) AS BLOB) OR guid = \(blob))"
         guard let number = Double(guid), !number.isNaN else {
             return """
                 SELECT ROWID AS rowid, typeof(guid) AS kind FROM \(table.rawValue)
@@ -91,6 +92,11 @@ enum MessagesNativeTargetLookup {
             """
     }
 
+    static func guidBytesPredicate(for guid: String, in table: GUIDTable = .message, parameter: Int = 1) -> String {
+        let owners = guidOwnerQuery(for: guid, in: table, parameter: parameter)
+        return "ROWID IN (SELECT rowid FROM (\(owners)) WHERE rowid IS NOT NULL)"
+    }
+
     static func blobLiteral(_ bytes: [UInt8]) -> String {
         "x'" + bytes.map { String(format: "%02x", $0) }.joined() + "'"
     }
@@ -106,9 +112,10 @@ enum MessagesNativeTargetLookup {
             """
     }
 
-    static func one(_ scope: SQLiteReadTransaction, _ sql: String, _ binds: [String]) throws -> SQLiteReader.Row {
+    static func one(_ scope: SQLiteReadTransaction, _ sql: String, _ binds: [String],
+                    trailingBlob: Data? = nil) throws -> SQLiteReader.Row {
         var result: SQLiteReader.Row?
-        try scope.forEachRow(sql, binds) { row in
+        try scope.forEachRow(sql, binds, trailingBlob: trailingBlob) { row in
             guard result == nil else { throw MessagesAXNavigationError.targetDrift }
             result = row
         }
