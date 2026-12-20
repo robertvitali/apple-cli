@@ -30,6 +30,15 @@ struct MessagesConversationRequest: Codable, Sendable {
             sandboxPrefix: plan.gate.sandboxActive ? plan.gate.sandboxPrefix : nil)
     }
 
+    /// A fingerprint is always 64 unescaped ASCII hex digits. Validate the exact
+    /// encoded size without inventing a baseline or returning a usable request.
+    static func validatePreview(_ plan: MessagesConversationPlan.Plan) throws {
+        _ = try Self(recipients: plan.recipients.map(\.candidate.address.canonical).sorted(),
+                     initialText: plan.initialText, service: plan.service,
+                     baselineSHA256: String(repeating: "0", count: 64),
+                     sandboxPrefix: plan.gate.sandboxActive ? plan.gate.sandboxPrefix : nil)
+    }
+
     private init(recipients: [String], initialText: String, service: String,
                  baselineSHA256: String, sandboxPrefix: String?) throws {
         guard (1...32).contains(recipients.count), service == "iMessage",

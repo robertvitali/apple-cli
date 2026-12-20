@@ -73,6 +73,20 @@
     ],
     "notes": "Pages default to 100 rows and accept limits from 1 to 1000. Ordering is by normalized last activity, then chat ROWID; `--order desc` is the default and `--order asc` reverses it. Chat metadata and participant addresses are read for the conversations on the requested page. Pass the returned `next_cursor` unchanged with the same order; null means there is no next page in this traversal. Cursors are limited to 4 KiB and are bound to the operation and ordering. The first page records the highest message and chat ROWIDs. Later pages exclude higher ROWIDs regardless of date, and only messages within the bound contribute to activity. An insert that reuses a deleted ROWID within either bound can affect later pages. Each invocation reads a fresh snapshot, so edits, deletions and changed memberships can still affect later pages; this is not an immutable snapshot or event replay. The result limit does not bound database snapshot or discovery scan cost. Missing required schema or failed queries are errors rather than empty results. Reads do not drive Messages UI or mark conversations read."
   },
+  "apple messages preview-creation": {
+    "description": "Check the addresses and initial text for a proposed iMessage conversation. Repeat `--recipient` for a group. This read-only command never opens a composer, creates a chat or sends a message. It refuses `--execute` unless `--dry-run` also appears.",
+    "examples": [
+      {
+        "title": "Preview a direct conversation",
+        "command": "apple messages preview-creation --recipient +12125550100 --service imessage --message 'Hello'"
+      },
+      {
+        "title": "Check a group roster",
+        "command": "apple messages preview-creation --recipient +12125550100 --recipient alex@example.com --service imessage --message 'Hello everyone'"
+      }
+    ],
+    "notes": "Supply 1–32 distinct addresses or Contacts names and a nonblank message of up to 2,048 UTF-8 bytes. The encoded request is limited to 4,096 bytes. Use a phone number with + and country code or an email address. Name matching can be approximate. Check every resolved address. If `data.unresolved_recipients` appears, inspect its zero-based input indexes and rerun with explicit addresses. No preview is returned until all recipients resolve.\n\nFor one recipient, `data.preview.existing_dm.status` is `unique`, `ambiguous` or `absent`. Only a unique local match includes a chat GUID and ROWID. Groups return `not_applicable` because several group chats can have the same members. Use `messages resolve-group` to select an existing group.\n\nOnly DM previews check the local Messages database. Group previews skip chat lookup. Both use local Contacts data for names. It cannot establish iMessage availability, reserve a destination or guarantee which chat Messages would use. Creation requires a first send and remains unavailable. Sandbox mode requires one allowed recipient and labeled text."
+  },
   "apple messages history": {
     "description": "Reads one exact conversation with bounded results. Supply exactly one of `--chat-guid` or `--chat-rowid`. GUIDs are opaque database identifiers; ROWIDs are positive identifiers local to this Messages database. Ambiguous GUIDs are refused. A message linked to several chats uses the selected conversation’s identity and group name.",
     "examples": [

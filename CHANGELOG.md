@@ -20,6 +20,12 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- `apple messages preview-creation` checks proposed DM and group recipients,
+  resolves Contacts names and reports an existing DM only when unique.
+  The command never sends a message or creates a conversation.
+- Conversation verification reads UTF-16 stores and checks available subject,
+  thread and reaction fields before accepting a plain initial message.
+
 - [`apple messages reply send`](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/reply/send.md)
   supports group text and file replies. Supply an existing child GUID as
   `--witness-reply-guid` and the full roster as repeated `--expected-handle` options.

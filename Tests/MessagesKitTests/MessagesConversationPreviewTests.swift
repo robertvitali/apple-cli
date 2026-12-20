@@ -64,6 +64,24 @@ struct MessagesConversationPreviewTests {
         #expect(preview.existing_dm.chat_rowid == nil)
     }
 
+    @Test func previewIgnoresUnrelatedGroupsButExecutionStillRequiresCompleteBaseline() throws {
+        let fx = try fixture()
+        try fx.exec("""
+            WITH RECURSIVE ids(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM ids WHERE i<5096)
+            INSERT INTO chat(ROWID,guid,style,service_name) SELECT i,'test-group-'||i,43,'iMessage' FROM ids;
+            INSERT INTO chat_handle_join SELECT ROWID,1 FROM chat WHERE ROWID BETWEEN 1000 AND 5096;
+            INSERT INTO chat_handle_join SELECT ROWID,2 FROM chat WHERE ROWID BETWEEN 1000 AND 5096;
+            """)
+        let addresses = ["+12125550101", "+12125550102"]
+        #expect(throws: MessagesConversationStore.Failure.limitExceeded) {
+            try MessagesConversationBaseline.read(databasePath: fx.path,
+                recipients: addresses.map(MessagesConversationAddress.parse), deadline: .millisecondsFromNow(5000))
+        }
+        let preview = try read(fx, addresses)
+        #expect(preview.existing_dm.status == "not_applicable")
+        #expect(preview.recipients == addresses)
+    }
+
     @Test func serializationHasNoExecutionBaselineOrContactProvenance() throws {
         let fx = try fixture()
         let bytes = try JSONEncoder().encode(read(fx))

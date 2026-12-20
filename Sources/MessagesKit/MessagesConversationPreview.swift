@@ -22,21 +22,25 @@ enum MessagesConversationPreview {
     static func read(databasePath: String, plan: MessagesConversationPlan.Plan,
                      deadline: WorkerDeadline, isCancelled: @escaping () -> Bool = { false }) throws -> Payload {
         let addresses = plan.recipients.map(\.candidate.address)
-        let baseline = try MessagesConversationBaseline.read(databasePath: databasePath,
-            recipients: addresses, deadline: deadline, isCancelled: isCancelled)
-        // Advisory database state may change, but deterministic wire limits
-        // must agree with execution. This pure construction performs no handoff.
-        _ = try MessagesConversationRequest(plan: plan, baseline: baseline)
+        guard !isCancelled() else { throw WorkerProtocolError.cancelled }
+        guard !deadline.expired else { throw WorkerProtocolError.deadlineExpired }
+        try MessagesConversationRequest.validatePreview(plan)
         let existing: ExistingDM
         if plan.isGroup {
             // Same participants do not establish native group reuse semantics.
             existing = .init(status: "not_applicable", chat_rowid: nil, chat_guid: nil)
-        } else if baseline.matchingConversations.count == 1, let match = baseline.matchingConversations.first {
-            existing = .init(status: "unique", chat_rowid: match.rowid, chat_guid: match.guid)
         } else {
-            existing = .init(status: baseline.matchingConversations.isEmpty ? "absent" : "ambiguous",
-                             chat_rowid: nil, chat_guid: nil)
+            let baseline = try MessagesConversationBaseline.read(databasePath: databasePath,
+                recipients: addresses, deadline: deadline, isCancelled: isCancelled)
+            if baseline.matchingConversations.count == 1, let match = baseline.matchingConversations.first {
+                existing = .init(status: "unique", chat_rowid: match.rowid, chat_guid: match.guid)
+            } else {
+                existing = .init(status: baseline.matchingConversations.isEmpty ? "absent" : "ambiguous",
+                                 chat_rowid: nil, chat_guid: nil)
+            }
         }
+        guard !isCancelled() else { throw WorkerProtocolError.cancelled }
+        guard !deadline.expired else { throw WorkerProtocolError.deadlineExpired }
         return Payload(advisory: true, initial_send_required: true, initial_message: plan.initialText,
                        service: plan.service, recipients: addresses.map(\.canonical), existing_dm: existing)
     }

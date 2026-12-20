@@ -13,6 +13,71 @@ struct MessagesConversationCommandTests {
         try fx.exec("ALTER TABLE message ADD COLUMN is_sent INTEGER;")
         return fx
     }
+
+    private func publicPreview(_ recipients: [String], flags: [String] = [], path: String,
+                               records: [MessagesConversationRawContacts.Record] = []) throws -> ([String: Any], Int32?) {
+        let arguments = ["preview-creation", "--service", "imessage", "--message", "apple-cli-test preview"]
+            + recipients.flatMap { ["--recipient", $0] } + flags
+        let command = try #require(try MessagesCommand.parseAsRoot(arguments) as? MessagesPreviewCreation)
+        let output = MemoryOutputSink()
+        var code: Int32?
+        do {
+            try Output.withStreams(CLIStreams(stdout: output, stderr: MemoryOutputSink())) {
+                try command.run(databasePath: path, loadContacts: { _ in
+                    if records.isEmpty { Issue.record("unexpected Contacts access") }
+                    return records
+                }, resolveGate: MessagesCommandDependencies.hermeticGate(allowedRecipients: ["+12125550100"]))
+            }
+        } catch let exit as ExitCode { code = exit.rawValue }
+        return (try #require(JSONSerialization.jsonObject(with: output.data) as? [String: Any]), code)
+    }
+
+    @Test func publicPreviewResolvesDMAndGroupWithoutChangingStore() throws {
+        let fx = try fixture(), url = URL(fileURLWithPath: fx.path)
+        let original = try Data(contentsOf: url)
+        for addresses in [["+12125550100"], ["+12125550101", "+12125550102"]] {
+            let result = try publicPreview(addresses, path: fx.path)
+            #expect(result.1 == nil)
+            let data = try #require(result.0["data"] as? [String: Any])
+            #expect(data["executed"] as? Bool == false)
+            #expect(data["dry_run"] as? Bool == true)
+            #expect(data["execution_available"] as? Bool == false)
+            let plan = try #require(data["preview"] as? [String: Any])
+            #expect(plan["recipients"] as? [String] == addresses)
+            #expect(plan["initial_message"] as? String == "apple-cli-test preview")
+            let dm = try #require(plan["existing_dm"] as? [String: Any])
+            #expect(dm["status"] as? String == (addresses.count == 1 ? "unique" : "not_applicable"))
+            #expect(dm["chat_rowid"] as? Int == (addresses.count == 1 ? 3 : nil))
+        }
+        #expect(try Data(contentsOf: url) == original)
+    }
+
+    @Test func publicPreviewRefusesExecutionAndInvalidRosters() throws {
+        let args = ["preview-creation", "--recipient", "+12125550100", "--service", "imessage", "--message", "hello"]
+        #expect(throws: (any Error).self) { try MessagesCommand.parseAsRoot(args + ["--experimental-ui-handoff"]) }
+        #expect(try publicPreview(["Alice"], flags: ["--execute"], path: "/synthetic-missing").1 == 64)
+        #expect(try publicPreview(["+12125550100", "+1 212 555 0100"], path: "/synthetic-missing").1 == 64)
+        #expect(try publicPreview(["+abc"], path: "/synthetic-missing").1 == 64)
+        let sandbox = try publicPreview(["+12125550100", "+12125550101"], flags: ["--test-mode"], path: "/synthetic-missing")
+        #expect(sandbox.1 != nil)
+        #expect(sandbox.0["data"] == nil)
+        let fx = try fixture()
+        let preview = try publicPreview(["+12125550100"], flags: ["--execute", "--dry-run"], path: fx.path)
+        #expect(preview.1 == nil)
+        #expect((preview.0["data"] as? [String: Any])?["executed"] as? Bool == false)
+    }
+
+    @Test func publicPreviewDoesNotGuessAmongContactNumbers() throws {
+        let result = try publicPreview(["Alice Example"], path: "/synthetic-missing", records: [
+            .init(fullName: "Alice Example", nickname: "", rawAddress: "+12125550100"),
+            .init(fullName: "Alice Example", nickname: "", rawAddress: "+12125550101")])
+        let data = try #require(result.0["data"] as? [String: Any])
+        #expect(data["executed"] as? Bool == false)
+        #expect(data["preview"] == nil)
+        let unresolved = try #require(data["unresolved_recipients"] as? [[String: Any]])
+        #expect(unresolved.first?["reason"] as? String == "ambiguous")
+        #expect((unresolved.first?["candidates"] as? [[String: Any]])?.count == 2)
+    }
     private func command(_ flags: [String] = [], recipients: [String] = ["+12125550100"],
                          message: String = "apple-cli-test creation", service: String = "imessage") throws -> MessagesConversationCreate {
         try MessagesConversationCreate.parse(recipients.flatMap { ["--recipient", $0] }

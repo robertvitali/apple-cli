@@ -26,6 +26,24 @@ struct MessagesConversationRawContactsTests {
         return path
     }
 
+    @Test func nicknameOnlyContactCompetesWithNamedContact() throws {
+        let path = try fixture("""
+            DELETE FROM ZABCDEMAILADDRESS;
+            UPDATE ZABCDPHONENUMBER SET ZFULLNUMBER='+12125550100';
+            INSERT INTO ZABCDRECORD VALUES(2,NULL,NULL,' Al ');
+            INSERT INTO ZABCDPHONENUMBER VALUES(2,'+12125550101');
+            """)
+        let deadline = WorkerDeadline.millisecondsFromNow(5000)
+        let result = try MessagesConversationRecipientResolver.resolve("Al", deadline: deadline) {
+            try MessagesConversationRawContacts.read(paths: [path], deadline: deadline)
+        }
+        guard case .ambiguous(let candidates) = result else {
+            Issue.record("The shared nickname must not select a single address")
+            return
+        }
+        #expect(candidates.map(\.address.canonical).sorted() == ["+12125550100", "+12125550101"])
+    }
+
     @Test func preservesOriginalAddressesAndNames() throws {
         let path = try fixture()
         let records = try MessagesConversationRawContacts.read(paths: [path],

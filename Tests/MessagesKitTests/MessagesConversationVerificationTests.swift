@@ -13,6 +13,30 @@ struct MessagesConversationVerificationTests {
         return fx
     }
 
+    @Test(arguments: [MessagesConversationStore.WatermarkTable.chat, .message])
+    func exactOwnerUsesNativeGUIDIndex(table: MessagesConversationStore.WatermarkTable) throws {
+        let fx = try fixture()
+        let name = table.rawValue
+        try fx.exec("""
+            CREATE INDEX receipt_guid ON \(name)(guid);
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<8192)
+                INSERT INTO \(name)(guid) SELECT printf('fixture-%05d',i) FROM ids;
+            INSERT INTO \(name)(_rowid_,guid) VALUES(90000,'7F51766E-EFBB-4CC3-AD13-C4878EC59BD2');
+            """)
+        let guid = "7F51766E-EFBB-4CC3-AD13-C4878EC59BD2"
+        func ownsRow() throws -> Bool {
+            var limits = SQLiteReadTransaction.Limits(timeout: 5, rows: 4096, bytes: 2_000_000, valueBytes: 1_048_576)
+            limits.fullScanSteps = 256
+            return try SQLiteReader.withBoundedReadTransaction(path: fx.path, limits: limits) { scope in
+                let schema = try MessagesConversationStore.validateSchema(in: scope)
+                return try MessagesConversationStore.hasUniqueOwner(guid, in: table, rowid: 90000, schema: schema, scope: scope)
+            }
+        }
+        #expect(try ownsRow())
+        try fx.exec("INSERT INTO \(name)(guid) VALUES(CAST('\(guid)' AS BLOB))")
+        #expect(try !ownsRow())
+    }
+
     private func baseline(_ fx: ChatFixture, _ recipients: [String] = ["+12125550100"]) throws -> MessagesConversationBaseline.Snapshot {
         try MessagesConversationBaseline.read(databasePath: fx.path,
             recipients: recipients.map(MessagesConversationAddress.parse), deadline: .millisecondsFromNow(5000))
@@ -30,6 +54,146 @@ struct MessagesConversationVerificationTests {
                       text: String? = nil) throws -> MessagesConversationVerification.Evidence? {
         try MessagesConversationVerification.read(databasePath: fx.path, baseline: before,
             initialText: text ?? self.text, deadline: .millisecondsFromNow(5000))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func creationEnforcesGUIDLimitAndOwnershipInUTF16(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.exec("ALTER TABLE message ADD COLUMN is_sent INTEGER")
+        let before = try baseline(fx)
+        try send(fx)
+        let maximum = String(repeating: "g", count: 512)
+        try fx.exec("UPDATE message SET guid='\(maximum)' WHERE ROWID=60")
+        #expect(try read(fx, before)?.messageGUID == maximum)
+        try fx.exec("UPDATE message SET guid='\(maximum)x' WHERE ROWID=60")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        try fx.exec("UPDATE message SET guid='abc' WHERE ROWID=60")
+        for alias in ["CAST('abc' AS BLOB)", "X'616263'"] {
+            try fx.exec("UPDATE message SET guid=\(alias) WHERE ROWID=2")
+            #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        }
+        try fx.exec("UPDATE message SET guid='unrelated' WHERE ROWID=2")
+        #expect(try read(fx, before)?.messageGUID == "abc")
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func creationReadsNativeTextFromEachUTF16Store(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try ChatFixture(utf16Encoding: encoding)
+        try fx.exec("""
+            ALTER TABLE message ADD COLUMN is_sent INTEGER;
+            ALTER TABLE handle ADD COLUMN country TEXT;
+            UPDATE chat SET guid='会話🦋' WHERE ROWID=3;
+            INSERT INTO handle(ROWID,id,country) VALUES(99,'5550199','us');
+            INSERT INTO chat(ROWID,guid,style,service_name) VALUES(99,'unrelated',45,'iMessage');
+            INSERT INTO chat_handle_join VALUES(99,99);
+            """)
+        let before = try baseline(fx)
+        #expect(before.matchingConversations.map(\.guid) == ["会話🦋"])
+        let group = try baseline(fx, ["+12125550101", "+12125550102"])
+        try send(fx)
+        try fx.exec("UPDATE message SET guid='送信🦋',text='apple-cli-test 初回🦋' WHERE ROWID=60")
+        let seen = try #require(try read(fx, before, text: "apple-cli-test 初回🦋"))
+        #expect(seen.messageGUID == "送信🦋")
+        #expect(seen.conversation.rowid == 3)
+        #expect(seen.observation == .presentAtBaseline)
+        #expect(try read(fx, group, text: "apple-cli-test 初回🦋") == nil)
+        try send(fx, id: 61, chat: 1)
+        #expect(try read(fx, group)?.conversation.rowid == 1)
+    }
+
+    @Test(arguments: [
+        "associated_message_type=2001, associated_message_guid='p:0/fixture'",
+        "associated_message_type=3001, associated_message_guid='p:0/fixture'",
+        "associated_message_type=2001", "associated_message_guid='p:0/fixture'",
+        "associated_message_emoji='🐈'", "associated_message_type=x'30'",
+        "associated_message_type=0.0", "associated_message_guid=char(0)",
+    ])
+    func creationWithholdsReceiptForAssociatedMessages(_ assignment: String) throws {
+        let fx = try fixture()
+        try fx.exec("""
+            ALTER TABLE message ADD COLUMN associated_message_type;
+            ALTER TABLE message ADD COLUMN associated_message_guid TEXT;
+            ALTER TABLE message ADD COLUMN associated_message_emoji TEXT;
+            """)
+        let before = try baseline(fx)
+        try send(fx)
+        try fx.exec("UPDATE message SET associated_message_type=0 WHERE rowid=60")
+        #expect(try read(fx, before)?.messageRowid == 60)
+        try fx.exec("UPDATE message SET \(assignment) WHERE rowid=60")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+    }
+
+    @Test(arguments: ["subject='extra'", "subject=char(0)", "subject=zeroblob(0)",
+                      "thread_originator_guid='parent',thread_originator_part='2:0'",
+                      "thread_originator_guid='parent'", "thread_originator_part='0'",
+                      "thread_originator_guid=x'00'", "thread_originator_part=0"])
+    func creationWithholdsReceiptForExtraContentOrReplyContext(_ assignment: String) throws {
+        let fx = try fixture()
+        try fx.addThreadOriginatorColumns()
+        let columns = try SQLiteReader(path: fx.path).query("SELECT name FROM pragma_table_info('message') WHERE name='subject'")
+        if columns.isEmpty { try fx.exec("ALTER TABLE message ADD subject TEXT") }
+        let before = try baseline(fx)
+        try send(fx)
+        #expect(try read(fx, before)?.messageRowid == 60)
+        try fx.exec("UPDATE message SET subject='',thread_originator_guid='',thread_originator_part='' WHERE rowid=60")
+        #expect(try read(fx, before)?.messageRowid == 60)
+        try fx.exec("UPDATE message SET \(assignment) WHERE rowid=60")
+        if assignment == "thread_originator_part=0" {
+            let types = try SQLiteReader(path: fx.path).query("SELECT typeof(thread_originator_part) AS kind FROM message WHERE rowid=60")
+            #expect(types.first?["kind"] == "integer")
+        }
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+    }
+
+    @Test(arguments: [60, 61])
+    func sameTextReplyPreventsReceiptInEitherRowOrder(_ contextualID: Int) throws {
+        let fx = try fixture()
+        try fx.addThreadOriginatorColumns(guid: true, part: false)
+        let before = try baseline(fx)
+        try send(fx)
+        try send(fx, id: 61)
+        try fx.exec("UPDATE message SET thread_originator_guid='root' WHERE rowid=\(contextualID)")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        try fx.exec("UPDATE message SET text='different',thread_originator_guid=CAST(zeroblob(2100000) AS TEXT) WHERE rowid=\(contextualID)")
+        #expect(try read(fx, before)?.messageRowid == (contextualID == 60 ? 61 : 60))
+    }
+
+    @Test(arguments: [60, 61])
+    func sameTextReactionPreventsCreationReceiptInEitherRowOrder(_ reactionID: Int) throws {
+        let fx = try fixture()
+        try fx.exec("ALTER TABLE message ADD COLUMN associated_message_type INTEGER")
+        let before = try baseline(fx)
+        try send(fx)
+        try send(fx, id: 61)
+        try fx.exec("UPDATE message SET associated_message_type=2001 WHERE ROWID=\(reactionID)")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        try fx.exec("UPDATE message SET text='different' WHERE ROWID=\(reactionID)")
+        #expect(try read(fx, before)?.messageRowid == (reactionID == 60 ? 61 : 60))
+    }
+
+    @Test(arguments: ["SuBJeCt", "ThReAd_OrIgInAtOr_GuId", "ThReAd_OrIgInAtOr_PaRt"])
+    func matchingRowChecksMixedCaseContextWithinValueLimit(_ column: String) throws {
+        let fx = try fixture()
+        let existing = try SQLiteReader(path: fx.path).query(
+            "SELECT name FROM pragma_table_info('message') WHERE name = ?1 COLLATE NOCASE", [column])
+        if existing.isEmpty {
+            try fx.exec("ALTER TABLE message ADD COLUMN \(column) TEXT")
+        } else {
+            try fx.exec("ALTER TABLE message RENAME COLUMN \(column.lowercased()) TO \(column)")
+        }
+        let before = try baseline(fx)
+        try send(fx)
+        #expect(try read(fx, before)?.messageRowid == 60)
+        try fx.exec("UPDATE message SET \(column)=char(0) WHERE rowid=60")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        try fx.exec("UPDATE message SET \(column)=CAST(zeroblob(2100000) AS TEXT) WHERE rowid=60")
+        #expect(throws: SQLiteReadTransaction.Failure.valueLimit) { try read(fx, before) }
+    }
+
+    @Test func generatedThreadEvidenceFailsBeforeHandoff() throws {
+        let fx = try fixture()
+        try fx.exec("ALTER TABLE message ADD thread_originator_guid TEXT GENERATED ALWAYS AS (NULL) VIRTUAL")
+        #expect(throws: MessagesConversationStore.Failure.unsupportedSchema) { try baseline(fx) }
     }
 
     @Test func firstMessageMatchesItsCompleteUTF8Text() throws {

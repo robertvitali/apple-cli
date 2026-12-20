@@ -43,7 +43,7 @@ enum MessagesConversationVerification {
             limits: .init(timeout: min(5, Double(deadline.remainingNanoseconds) / 1_000_000_000),
                           rows: 65_536, bytes: 16_777_216, valueBytes: 1_048_576),
             isCancelled: { isCancelled() || deadline.expired }) { scope in
-                try MessagesConversationStore.validateSchema(in: scope)
+                let schema = try MessagesConversationStore.validateSchema(in: scope)
                 // Finish enumeration before dependent reads: the transaction forbids
                 // reentrant queries and a truncated set cannot prove uniqueness.
                 var rows: [SQLiteReader.Row] = []
@@ -65,18 +65,20 @@ enum MessagesConversationVerification {
                     guard case .integer(let id)? = row.values["id"], id > baseline.maximumMessageRowid,
                           case .integer(let own)? = row.values["is_from_me"], own == 0 || own == 1,
                           case .blob(let serviceBytes)? = row.values["service"] else { throw Failure.invalidObservation }
-                    guard let service = MessagesConversationStore.exactUTF8(serviceBytes) else {
+                    guard let service = schema.text(serviceBytes) else {
                         throw SQLiteReadTransaction.Failure.invalidText
                     }
                     guard own == 1, service.utf8.elementsEqual("iMessage".utf8) else { continue }
-                    let matches = try matchesInitialText(row, initialText)
+                    let matches = try matchesInitialText(row, initialText, schema: schema)
                     try checkpoint()
                     guard matches else { continue }
                     guard case .integer(1)? = row.values["is_sent"],
                           case .integer(0)? = row.values["error"] else { throw Failure.invalidObservation }
-                    let messageGUID = try guid(row.values["guid"])
-                    try verifyMessageGUID(messageGUID, rowid: id, in: scope)
-                    let conversation = try conversation(for: id, in: scope)
+                    let messageGUID = try guid(row.values["guid"], schema: schema)
+                    guard try MessagesConversationStore.hasUniqueOwner(messageGUID, in: .message, rowid: id, schema: schema, scope: scope) else {
+                        throw Failure.invalidObservation
+                    }
+                    let conversation = try conversation(for: id, schema: schema, in: scope)
                     guard conversation.recipients == baseline.requestedRecipients,
                           conversation.style == (baseline.requestedRecipients.count > 1 ? 43 : 45) else { continue }
                     if baseline.requestedRecipients.count == 1, baseline.matchingConversations.count == 1 {
@@ -84,6 +86,7 @@ enum MessagesConversationVerification {
                             throw Failure.invalidObservation
                         }
                     }
+                    try requirePlainContext(messageRowid: id, columns: schema.initialMessageContextColumns, in: scope)
                     try requireNoAttachments(messageRowid: id, in: scope)
                     guard result == nil else { throw Failure.ambiguous }
                     let observation: Observation
@@ -104,7 +107,7 @@ enum MessagesConversationVerification {
                     for row in rows where row.values["id"] != .integer(result.messageRowid)
                         && row.values["is_from_me"] == .integer(1) {
                         try checkpoint()
-                        if try matchesInitialText(row, initialText) { throw Failure.ambiguous }
+                        if try matchesInitialText(row, initialText, schema: schema) { throw Failure.ambiguous }
                     }
                 }
                 try checkpoint()
@@ -112,13 +115,14 @@ enum MessagesConversationVerification {
             }
     }
 
-    private static func matchesInitialText(_ row: SQLiteReader.Row, _ initialText: String) throws -> Bool {
+    private static func matchesInitialText(_ row: SQLiteReader.Row, _ initialText: String,
+                                           schema: MessagesConversationStore.Schema) throws -> Bool {
         let column: String?
         switch row.values["text_type"] {
         case .text("null"): column = nil
         case .text("text"):
             guard case .blob(let bytes)? = row.values["text"],
-                  let value = MessagesConversationStore.exactUTF8(bytes) else { throw Failure.invalidObservation }
+                  let value = schema.text(bytes) else { throw Failure.invalidObservation }
             column = value
         default: throw Failure.invalidObservation
         }
@@ -143,29 +147,16 @@ enum MessagesConversationVerification {
         }
     }
 
-    private static func guid(_ value: SQLiteReader.Row.Value?) throws -> String {
-        guard case .blob(let bytes)? = value, !bytes.isEmpty, bytes.count <= 512,
-              let guid = MessagesConversationStore.exactUTF8(bytes),
+    private static func guid(_ value: SQLiteReader.Row.Value?, schema: MessagesConversationStore.Schema) throws -> String {
+        guard case .blob(let bytes)? = value, !bytes.isEmpty,
+              let guid = schema.text(bytes, limit: 512),
               !guid.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw Failure.invalidObservation
         }
         return guid
     }
 
-    private static func verifyMessageGUID(_ guid: String, rowid: Int64,
-                                          in scope: SQLiteReadTransaction) throws {
-        var found = false
-        try scope.forEachRow("SELECT _rowid_ AS id FROM message WHERE CAST(guid AS BLOB)=CAST(?1 AS BLOB) LIMIT 2",
-                            [guid]) { row in
-            guard !found, case .integer(let id)? = row.values["id"], id == rowid else {
-                throw Failure.invalidObservation
-            }
-            found = true
-        }
-        guard found else { throw Failure.invalidObservation }
-    }
-
-    private static func conversation(for messageRowid: Int64,
+    private static func conversation(for messageRowid: Int64, schema: MessagesConversationStore.Schema,
                                      in scope: SQLiteReadTransaction) throws -> MessagesConversationStore.Conversation {
         var chatID: Int64?
         try scope.forEachRow("""
@@ -188,13 +179,31 @@ enum MessagesConversationVerification {
             """, [String(chatID)]) { row in
                 guard header == nil, case .integer(let id)? = row.values["id"], id == chatID,
                       case .integer(let style)? = row.values["style"], [43, 45].contains(style),
-                      case .blob(let service)? = row.values["service_name"], service.elementsEqual("iMessage".utf8),
+                      case .blob(let service)? = row.values["service_name"], schema.text(service)?.utf8.elementsEqual("iMessage".utf8) == true,
                       case .blob(let guid)? = row.values["guid"] else { throw Failure.invalidObservation }
                 header = .init(rowid: id, style: style, guidBytes: guid)
             }
         guard let header else { throw Failure.invalidObservation }
-        let members = try MessagesConversationStore.members(chatRowid: chatID, in: scope)
-        return try MessagesConversationStore.verifiedConversation(header: header, members: members, in: scope)
+        let members = try MessagesConversationStore.members(chatRowid: chatID, schema: schema, in: scope)
+        return try MessagesConversationStore.verifiedConversation(header: header, members: members, schema: schema, in: scope)
+    }
+
+    private static func requirePlainContext(messageRowid: Int64, columns: [String],
+                                            in scope: SQLiteReadTransaction) throws {
+        guard !columns.isEmpty else { return }
+        // Only stored context columns admitted by validateSchema can occur.
+        // Inspect the matching row so unrelated large subjects or thread fields
+        // do not consume the read limit for an otherwise verifiable send.
+        let plain = columns.map { column in
+            if column == "associated_message_type" {
+                return "(associated_message_type IS NULL OR (typeof(associated_message_type)='integer' AND associated_message_type=0))"
+            }
+            return "(\(column) IS NULL OR (typeof(\(column))='text' AND length(CAST(\(column) AS BLOB))=0))"
+        }.joined(separator: " AND ")
+        var matched = false
+        try scope.forEachRow("SELECT 1 FROM message WHERE _rowid_=CAST(?1 AS INTEGER) AND \(plain)",
+                             [String(messageRowid)]) { _ in matched = true }
+        guard matched else { throw Failure.invalidObservation }
     }
 
     private static func requireNoAttachments(messageRowid: Int64, in scope: SQLiteReadTransaction) throws {

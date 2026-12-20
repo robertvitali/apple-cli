@@ -6,13 +6,26 @@ import Foundation
 enum MessagesConversationStore {
     enum Failure: Error { case invalidRequest, unsupportedSchema, invalidObservation, limitExceeded }
     struct Schema {
+        let indexableGUIDTables: Set<WatermarkTable>
         let hasStoredHandleCountry: Bool
-    }
+        let initialMessageContextColumns: [String]
+        let encoding: MessagesNativeTargetLookup.StoredTextEncoding
 
-    // Preserve a leading U+FEFF and reject malformed UTF-8 instead of repairing evidence.
-    static func exactUTF8(_ bytes: Data) -> String? {
-        let text = String(decoding: bytes, as: UTF8.self)
-        return text.utf8.elementsEqual(bytes) ? text : nil
+        // Compare identities and enforce protocol limits in UTF-8 after strict storage decoding.
+        func text(_ bytes: Data, limit: Int? = nil) -> String? {
+            if let limit, bytes.count > limit * (encoding == .utf8 ? 1 : 2) { return nil }
+            let decoded: String
+            if encoding == .utf8 {
+                // Identity data may start with U+FEFF. Preserve it even in UTF-8.
+                decoded = String(decoding: bytes, as: UTF8.self)
+                guard decoded.utf8.elementsEqual(bytes) else { return nil }
+            } else {
+                guard let value = try? encoding.exactText(.blob(bytes)) else { return nil }
+                decoded = value
+            }
+            if let limit, decoded.utf8.count > limit { return nil }
+            return decoded
+        }
     }
 
     enum WatermarkTable: String { case chat, message }
@@ -39,7 +52,9 @@ enum MessagesConversationStore {
     /// handoff. Additional verifier-specific requirements must also be preflighted.
     @discardableResult
     static func validateSchema(in scope: SQLiteReadTransaction) throws -> Schema {
+        var indexableGUIDTables = Set<WatermarkTable>()
         var hasStoredHandleCountry = false
+        var initialMessageContextColumns: [String] = []
         let requirements: [(String, Set<String>)] = [
             ("chat", ["guid", "style", "service_name"]),
             ("message", ["guid", "text", "attributedbody", "is_from_me", "is_sent", "error", "service"]),
@@ -68,12 +83,27 @@ enum MessagesConversationStore {
                 guard name != "_rowid_", !required.contains(name) || hidden == 0 else {
                     throw Failure.unsupportedSchema
                 }
+                if name == "guid", let owner = WatermarkTable(rawValue: table),
+                   case .text(let type)? = row.values["declared_type"],
+                   ["TEXT", "BLOB", ""].contains(type.uppercased()) {
+                    indexableGUIDTables.insert(owner)
+                }
+                if table == "message", [
+                    "subject", "thread_originator_guid", "thread_originator_part",
+                    "associated_message_guid", "associated_message_type", "associated_message_emoji",
+                ].contains(name) {
+                    guard hidden == 0 else { throw Failure.unsupportedSchema }
+                    initialMessageContextColumns.append(name)
+                }
                 if table == "handle", name == "country", hidden == 0 { hasStoredHandleCountry = true }
                 columns.insert(name)
             }
             guard required.isSubset(of: columns) else { throw Failure.unsupportedSchema }
         }
-        return Schema(hasStoredHandleCountry: hasStoredHandleCountry)
+        let probe = try scope.observationRows("SELECT \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS encoding", [])
+        let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: probe.first?.values["encoding"])
+        return Schema(indexableGUIDTables: indexableGUIDTables, hasStoredHandleCountry: hasStoredHandleCountry,
+                      initialMessageContextColumns: initialMessageContextColumns, encoding: encoding)
     }
 
     static func greatestRowid(in table: WatermarkTable, scope: SQLiteReadTransaction) throws -> Int64 {
@@ -134,14 +164,14 @@ enum MessagesConversationStore {
         }
     }
 
-    private static func storedMembers(chatRowid: Int64, hasStoredHandleCountry: Bool,
+    private static func storedMembers(chatRowid: Int64, schema: Schema, hasStoredHandleCountry: Bool,
                                       in scope: SQLiteReadTransaction) throws -> [StoredMember] {
         guard chatRowid > 0 else { throw Failure.invalidRequest }
         var members: [StoredMember] = []
         // Select only a boolean from an ordinary optional column. Byte equality
         // prevents SQLite affinity, collation or a generated column supplying it.
         let usCountry = hasStoredHandleCountry
-            ? "CASE WHEN typeof(h.country)='text' AND CAST(h.country AS BLOB) IN (X'5553',X'7573') THEN 1 ELSE 0 END"
+            ? "CASE WHEN typeof(h.country)='text' AND CAST(h.country AS BLOB) IN (CAST('US' AS BLOB),CAST('us' AS BLOB)) THEN 1 ELSE 0 END"
             : "0"
         // A row-ID join treats numeric text such as '.3e1' as 3. An INTEGER cast alone
         // truncates it to 0. Inspect both sets of candidates before checking storage types.
@@ -157,8 +187,8 @@ enum MessagesConversationStore {
                   case .integer(let joined)? = row.values["handle_id"], joined > 0,
                   case .integer(let actual)? = row.values["actual_handle"], actual == joined,
                   case .integer(let usCountry)? = row.values["us_country"],
-                  case .blob(let bytes)? = row.values["address"], bytes.count <= 512,
-                  let raw = exactUTF8(bytes) else { throw Failure.invalidObservation }
+                  case .blob(let bytes)? = row.values["address"],
+                  let raw = schema.text(bytes, limit: 512) else { throw Failure.invalidObservation }
             members.append(.init(raw: raw, hasUSCountry: usCountry == 1))
         }
         return members
@@ -173,36 +203,48 @@ enum MessagesConversationStore {
         return seen.sorted { $0.canonical < $1.canonical }
     }
 
-    static func members(chatRowid: Int64, in scope: SQLiteReadTransaction) throws -> [MessagesConversationAddress] {
-        try addresses(storedMembers(chatRowid: chatRowid, hasStoredHandleCountry: false, in: scope))
+    static func members(chatRowid: Int64, schema: Schema, in scope: SQLiteReadTransaction) throws -> [MessagesConversationAddress] {
+        try addresses(storedMembers(chatRowid: chatRowid, schema: schema, hasStoredHandleCountry: false, in: scope))
     }
 
     static func matches(header: Header, requested: [MessagesConversationAddress], schema: Schema,
                         in scope: SQLiteReadTransaction) throws -> Bool {
         let dm = header.style == 45 && requested.count == 1
-        let stored = try storedMembers(chatRowid: header.rowid, hasStoredHandleCountry: dm && schema.hasStoredHandleCountry,
+        let stored = try storedMembers(chatRowid: header.rowid, schema: schema, hasStoredHandleCountry: dm && schema.hasStoredHandleCountry,
                                        in: scope)
         if dm, stored.count == 1, stored[0].excludes(requested[0]) { return false }
         return try addresses(stored) == requested
     }
 
-    static func verifiedConversation(header: Header, members: [MessagesConversationAddress],
+    static func hasUniqueOwner(_ guid: String, in table: WatermarkTable, rowid: Int64,
+                               schema: Schema, scope: SQLiteReadTransaction) throws -> Bool {
+        // The stored TEXT bytes depend on the database encoding. Also check BLOB
+        // owners that carry the external UTF-8 spelling of the same identifier.
+        let exact = "(CAST(guid AS BLOB) = CAST(?1 AS BLOB) OR guid = ?2)"
+        // Numeric keys can share a textual spelling. For those GUIDs and
+        // non-text affinities, avoid narrowing by an affinity-dependent seek.
+        let indexed = schema.indexableGUIDTables.contains(table) && Double(guid) == nil
+        let predicate = indexed
+            ? "guid COLLATE BINARY IN (?1, CAST(?1 AS BLOB), ?2) AND \(exact)"
+            : exact
+        let rows = try scope.observationRows("""
+            SELECT _rowid_ AS id FROM \(table.rawValue)
+            WHERE \(predicate)
+            LIMIT 2
+            """, [guid], trailingBlob: Data(guid.utf8))
+        return rows.count == 1 && rows[0].values["id"] == .integer(rowid)
+    }
+
+    static func verifiedConversation(header: Header, members: [MessagesConversationAddress], schema: Schema,
                                      in scope: SQLiteReadTransaction) throws -> Conversation {
-        guard !members.isEmpty, let bytes = header.guidBytes, !bytes.isEmpty, bytes.count <= 512,
-              let guid = exactUTF8(bytes),
+        guard !members.isEmpty, let bytes = header.guidBytes, !bytes.isEmpty,
+              let guid = schema.text(bytes, limit: 512),
               !guid.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw Failure.invalidObservation
         }
-        var owner: Int64?
-        try scope.forEachRow("""
-            SELECT _rowid_ AS id FROM chat WHERE CAST(guid AS BLOB)=CAST(?1 AS BLOB) LIMIT 2
-            """, [guid]) { row in
-            guard owner == nil, case .integer(let id)? = row.values["id"], id == header.rowid else {
-                throw Failure.invalidObservation
-            }
-            owner = id
+        guard try hasUniqueOwner(guid, in: .chat, rowid: header.rowid, schema: schema, scope: scope) else {
+            throw Failure.invalidObservation
         }
-        guard owner == header.rowid else { throw Failure.invalidObservation }
         return Conversation(rowid: header.rowid, guid: guid, style: header.style, recipients: members)
     }
 }

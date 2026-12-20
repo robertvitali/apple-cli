@@ -64,11 +64,11 @@ enum MessagesConversationRawContacts {
                         selectedBytes += first.utf8.count + last.utf8.count + nickname.utf8.count + raw.utf8.count
                         guard selectedBytes <= 8_388_608 else { throw Failure.limitExceeded }
                         let fullName = [first, last].filter { !$0.isEmpty }.joined(separator: " ")
-                        // Match legacy name construction, but never normalize or discard
-                        // an address based on its syntax, including an empty address.
-                        if !fullName.trimmingCharacters(in: .whitespaces).isEmpty {
-                            records.append(Record(fullName: fullName,
-                                nickname: nickname.trimmingCharacters(in: .whitespaces), rawAddress: raw))
+                        // A nickname can compete with a named contact. Keep the original
+                        // address, even when invalid, so resolution cannot hide ambiguity.
+                        let alias = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !alias.isEmpty {
+                            records.append(Record(fullName: fullName, nickname: alias, rawAddress: raw))
                         }
                     }
                 }

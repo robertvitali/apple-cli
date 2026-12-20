@@ -47,7 +47,7 @@ enum MessagesConversationBaseline {
             guard try MessagesConversationStore.matches(header: header, requested: requested,
                                                         schema: schema, in: scope) else { continue }
             guard matches.count < 256 else { throw MessagesConversationStore.Failure.limitExceeded }
-            matches.append(try MessagesConversationStore.verifiedConversation(header: header, members: requested, in: scope))
+            matches.append(try MessagesConversationStore.verifiedConversation(header: header, members: requested, schema: schema, in: scope))
         }
         return Snapshot(maximumChatRowid: maximumChat, maximumMessageRowid: maximumMessage,
                         requestedRecipients: requested, matchingConversations: matches)
