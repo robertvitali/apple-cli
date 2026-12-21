@@ -23,6 +23,9 @@ JSON output are stable per the versioning policy — breaking changes bump
 - `apple messages preview-creation` checks proposed DM and group recipients,
   resolves Contacts names and reports an existing DM only when unique.
   The command never sends a message or creates a conversation.
+- The internal conversation worker checks the proposed chat ID and roster again
+  before sending and rejects a receipt from a different chat. Automatic creation
+  remains unavailable.
 - Conversation verification reads UTF-16 stores and checks available subject,
   thread and reaction fields before accepting a plain initial message.
 

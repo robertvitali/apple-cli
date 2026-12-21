@@ -8,9 +8,11 @@ private struct CreationWorkerFixture {
     let db: ChatFixture
     let baseline: MessagesConversationBaseline.Snapshot
     let payload: MessagesConversationRequest
-    init(text: String = "apple-cli-test creation", recipients: [String] = ["+12125550100"]) throws {
+    init(text: String = "apple-cli-test creation", recipients: [String] = ["+12125550100"],
+         seed: (ChatFixture) throws -> Void = { _ in }) throws {
         db = try ChatFixture()
         try db.exec("ALTER TABLE message ADD COLUMN is_sent INTEGER;")
+        try seed(db)
         let result = try MessagesConversationPlan.build(inputs: recipients, message: text,
             service: "imessage", gate: .init(willExecute: true, sandboxActive: false,
                 sandboxPrefix: "apple-cli-test", allowedRecipients: []), deadline: .millisecondsFromNow(5000), loadContacts: { [] })
@@ -25,8 +27,13 @@ private struct CreationWorkerFixture {
                          body: MessagesAXBodyTextSnapshot(text: text, characterCount: text.utf16.count))
     }
 
-    func composer(send: @escaping () throws -> Void) -> MessagesConversationWorkerSequence.PreparedComposer {
-        .init(readEnvelope: envelope, send: send)
+    func route(_ guid: String = "iMessage;-;+12125550100") throws -> MessagesConversationWorkerSequence.Route {
+        .init(guid: guid, envelope: try envelope())
+    }
+
+    func composer(_ guid: String = "iMessage;-;+12125550100",
+                  send: @escaping () throws -> Void) throws -> MessagesConversationWorkerSequence.PreparedComposer {
+        .init(staged: try route(guid), readRoute: { try route(guid) }, send: { _, _, _ in try send() })
     }
 
     func currentBaseline(_ deadline: WorkerDeadline) throws -> MessagesConversationBaseline.Snapshot {
@@ -115,13 +122,14 @@ struct MessagesConversationWorkerTests {
     @Test func oneSendRequiresFreshBaselineAndPersistedEvidence() throws {
         let fx = try CreationWorkerFixture()
         var reads = 0, sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: { deadline in
-            reads += 1; return try fx.currentBaseline(deadline)
-        }, prepare: { _, _ in
-            fx.composer { sends += 1; try fx.send() }
-        }, verify: { before, deadline in
-            observations += 1; return try fx.observe(before, deadline)
-        }, pause: { _ in })
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: { deadline in
+                reads += 1; return try fx.currentBaseline(deadline)
+            }, prepare: { _, _ in
+                try fx.composer { sends += 1; try fx.send() }
+            }, verify: { before, deadline in
+                observations += 1; return try fx.observe(before, deadline)
+            }, pause: { _ in })
         let result = sequence.run(deadline: .millisecondsFromNow(5000))
         #expect(result.category == .ack)
         #expect(result.detail == "conversation-create-persisted-verified")
@@ -136,17 +144,24 @@ struct MessagesConversationWorkerTests {
         let fx = try CreationWorkerFixture(recipients: requested)
         try fx.db.exec("UPDATE handle SET service='iMessage' WHERE ROWID=2")
         var sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in fx.composer {
-                sends += 1
-                // One or two resolved handles can survive a three-recipient composer handoff.
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in
                 try fx.db.exec("""
                     INSERT INTO chat(ROWID,guid,style,service_name)
-                    VALUES(70,'synthetic-routed-chat',\(resolvedCount == 1 ? 45 : 43),'iMessage');
-                    INSERT INTO chat_handle_join SELECT 70,ROWID FROM handle WHERE ROWID BETWEEN 1 AND \(resolvedCount);
+                    VALUES(70,'synthetic-routed-chat',43,'iMessage');
+                    INSERT INTO chat_handle_join VALUES(70,1),(70,2),(70,3);
                     """)
-                try fx.send(chat: 70)
-            } }, verify: { before, deadline in
+                return try fx.composer("synthetic-routed-chat") {
+                    sends += 1
+                    // Simulate route narrowing inside the native handoff.
+                    try fx.db.exec("""
+                        UPDATE chat SET style=\(resolvedCount == 1 ? 45 : 43) WHERE ROWID=70;
+                        DELETE FROM chat_handle_join WHERE chat_id=70 AND handle_id>\(resolvedCount);
+                        """)
+                    try fx.send(chat: 70)
+                }
+            }, verify: { before, deadline in
                 observations += 1
                 return try fx.observe(before, deadline)
             }, pause: { _ in throw WorkerProtocolError.cancelled })
@@ -161,11 +176,187 @@ struct MessagesConversationWorkerTests {
         }
     }
 
+    @Test(arguments: [false, true], ["sibling", "guid", "member", "service", "message"])
+    func changeDuringNativeReadVetoesSend(group: Bool, change: String) throws {
+        let fx = try CreationWorkerFixture(recipients: group ? ["+12125550101", "+12125550102"] : ["+12125550100"])
+        let prior = try #require(fx.baseline.matchingConversations.first)
+        var sends = 0
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in
+                let route = try fx.route(prior.guid)
+                return .init(staged: route, readRoute: {
+                    let id = prior.rowid
+                    switch change {
+                    case "sibling":
+                        try fx.db.exec("""
+                            INSERT INTO chat(ROWID,guid,style,service_name)
+                            VALUES(70,'synthetic-sibling',\(prior.style),'iMessage');
+                            INSERT INTO chat_handle_join SELECT 70,handle_id FROM chat_handle_join WHERE chat_id=\(id);
+                            """)
+                    case "guid": try fx.db.exec("UPDATE chat SET guid='changed' WHERE ROWID=\(id)")
+                    case "member": try fx.db.exec("UPDATE handle SET id='+12125550198' WHERE ROWID=\(group ? 2 : 1)")
+                    case "service": try fx.db.exec("UPDATE chat SET service_name='RCS' WHERE ROWID=\(id)")
+                    default: try fx.send(chat: Int(id))
+                    }
+                    // The UI still reports its previous route.
+                    return route
+                }, send: { _, _, _ in sends += 1 })
+            }, verify: fx.observe, pause: { _ in throw WorkerProtocolError.cancelled })
+        let result = sequence.run(deadline: .millisecondsFromNow(5000))
+        #expect(result.category == .failed)
+        #expect(sends == 0)
+        #expect(result.conversationResultDigest == nil)
+    }
+
+    @Test(arguments: ["no-row", "wrong-guid", "stale-service", "late-switch", "late-body", "late-store", "cancel"])
+    func requiresStableStagedAndFinalRoute(_ fault: String) throws {
+        let fx = try CreationWorkerFixture()
+        var sends = 0, reads = 0, cancelled = false
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in
+                let normal = try fx.route()
+                let changed = try fx.route("synthetic-other")
+                let bad = MessagesConversationWorkerSequence.Route(guid: normal.guid,
+                    envelope: .init(recipientAddresses: fx.payload.recipients, service: "SMS", body: normal.envelope.body))
+                let staged = fault == "no-row" ? changed : (fault == "stale-service" ? bad : normal)
+                return .init(staged: staged, readRoute: {
+                    reads += 1
+                    if fault == "wrong-guid" || (reads == 2 && fault == "late-switch") { return changed }
+                    if reads == 2 && fault == "late-body" {
+                        return .init(guid: normal.guid, envelope: .init(recipientAddresses: fx.payload.recipients,
+                                                                      service: "iMessage", body: nil))
+                    }
+                    if reads == 2 && fault == "late-store" {
+                        try fx.db.exec("UPDATE chat SET service_name='SMS' WHERE ROWID=3")
+                    }
+                    if reads == 2 && fault == "cancel" { cancelled = true }
+                    return normal
+                }, send: { _, _, _ in sends += 1 })
+            }, verify: fx.observe, isCancelled: { cancelled }, pause: { _ in throw WorkerProtocolError.cancelled })
+        #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .failed)
+        #expect(sends == 0)
+        #expect(reads == (fault == "stale-service" ? 0 : ["wrong-guid", "no-row"].contains(fault) ? 1 : 2))
+    }
+
+    @Test(arguments: ["reuse", "new", "two-new", "different-receipt"])
+    func groupRequiresExactStagedConversation(_ scenario: String) throws {
+        let fx = try CreationWorkerFixture(recipients: ["+12125550101", "+12125550102"])
+        var sends = 0
+        func add(_ id: Int) throws {
+            try fx.db.exec("""
+                INSERT INTO chat(ROWID,guid,style,service_name) VALUES(\(id),'synthetic-\(id)',43,'iMessage');
+                INSERT INTO chat_handle_join VALUES(\(id),2),(\(id),3);
+                """)
+        }
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in
+                try add(70)
+                if scenario == "two-new" { try add(71) }
+                let route = try fx.route(scenario == "reuse" ? "iMessage;+;chat999" : "synthetic-70")
+                return .init(staged: route, readRoute: { route }, send: { chat, request, deadline in
+                    #expect(chat.rowid == 70 && chat.guid == "synthetic-70")
+                    #expect(request.initialText == fx.payload.initialText)
+                    #expect(!deadline.expired)
+                    sends += 1
+                    // The original group has exactly the same roster.
+                    try fx.send(chat: scenario == "different-receipt" ? 1 : 70)
+                })
+            }, verify: fx.observe, pause: { _ in throw WorkerProtocolError.cancelled })
+        let result = sequence.run(deadline: .millisecondsFromNow(5000))
+        #expect(sends == (["reuse", "two-new"].contains(scenario) ? 0 : 1))
+        #expect(result.category == (scenario == "new" ? .ack : .failed))
+        #expect((result.conversationResultDigest != nil) == (scenario == "new"))
+    }
+
+    private static func addSecondDM(_ db: ChatFixture) throws {
+        try db.exec("""
+            INSERT INTO chat(ROWID,guid,style,service_name) VALUES(70,'second-dm',45,'iMessage');
+            INSERT INTO chat_handle_join VALUES(70,1);
+            """)
+    }
+
+    @Test func ambiguousDMRefusedEvenWithMatchingRequest() throws {
+        let fx = try CreationWorkerFixture(seed: Self.addSecondDM)
+        #expect(fx.baseline.matchingConversations.count == 2)
+        #expect(try fx.payload.matches(fx.baseline))
+        var preparations = 0
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline, prepare: { _, _ in
+                preparations += 1
+                throw WorkerProtocolError.cancelled
+            }, verify: fx.observe)
+        #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .refused)
+        #expect(preparations == 0)
+    }
+
+    @Test(arguments: ["missing", "second-dm", "changed-prior", "two-new", "unchanged-group"])
+    func destinationAfterPreparation(_ scenario: String) throws {
+        let group = !["missing", "second-dm"].contains(scenario)
+        let fx = try CreationWorkerFixture(recipients: group ? ["+12125550101", "+12125550102"] : ["+12125550100"])
+        let prior = try #require(fx.baseline.matchingConversations.first)
+        var reads = 0, sends = 0
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline, prepare: { _, _ in
+                // All store changes precede the observer. The native reads agree.
+                let guid: String
+                switch scenario {
+                case "missing":
+                    try fx.db.exec("DELETE FROM chat_handle_join WHERE chat_id=3")
+                    guid = prior.guid
+                case "second-dm":
+                    try Self.addSecondDM(fx.db)
+                    guid = "second-dm"
+                case "unchanged-group":
+                    guid = prior.guid
+                default:
+                    if scenario == "changed-prior" {
+                        try fx.db.exec("UPDATE chat SET guid='changed-prior' WHERE ROWID=1")
+                    } else {
+                        try fx.db.exec("""
+                            INSERT INTO chat(ROWID,guid,style,service_name) VALUES(70,'other-new',43,'iMessage');
+                            INSERT INTO chat_handle_join VALUES(70,2),(70,3);
+                            """)
+                    }
+                    try fx.db.exec("""
+                        INSERT INTO chat(ROWID,guid,style,service_name) VALUES(71,'latest',43,'iMessage');
+                        INSERT INTO chat_handle_join VALUES(71,2),(71,3);
+                        """)
+                    guid = "latest"
+                }
+                let route = try fx.route(guid)
+                return .init(staged: route, readRoute: { reads += 1; return route }, send: { chat, _, _ in
+                    sends += 1
+                    #expect(chat.hasSameIdentity(as: prior))
+                    try fx.send(chat: Int(chat.rowid))
+                })
+            }, verify: fx.observe, pause: { _ in throw WorkerProtocolError.cancelled })
+        let result = sequence.run(deadline: .millisecondsFromNow(5000))
+        let reuse = scenario == "unchanged-group"
+        #expect(reads == (reuse ? 2 : 1))
+        #expect(sends == (reuse ? 1 : 0))
+        #expect(result.category == (reuse ? .ack : .failed))
+        #expect((result.conversationResultDigest != nil) == reuse)
+    }
+
+    @Test func liveRegistryStillRefusesCreation() throws {
+        let fx = try CreationWorkerFixture()
+        let command = try MessagesConversationBinding(fx.payload).command
+        #expect(MessagesWorkerRegistry().operation(for: command) == nil)
+        #expect(throws: (any Error).self) {
+            try MessagesCommand.parseAsRoot(["conversations", "create", "--recipient", "+12125550100",
+                                             "--service", "imessage", "--message", "apple-cli-test creation"])
+        }
+    }
+
     @Test func staleInitialBaselinePreventsPreparation() throws {
         let fx = try CreationWorkerFixture()
         try fx.db.exec("INSERT INTO message(ROWID,guid) VALUES(99,'synthetic-concurrent');")
         var preparations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
             prepare: { _, _ in preparations += 1; throw WorkerProtocolError.cancelled }, verify: fx.observe, pause: { _ in })
         let result = sequence.run(deadline: .millisecondsFromNow(5000))
         #expect(result.category == .refused)
@@ -177,14 +368,15 @@ struct MessagesConversationWorkerTests {
         let fx = try CreationWorkerFixture(recipients: ["+12125550199"])
         var sends = 0
         var observation: MessagesConversationVerification.Observation?
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
             prepare: { _, _ in
                 try fx.db.exec("""
                     INSERT INTO handle(ROWID,id) VALUES(99,'+12125550199');
                     INSERT INTO chat(ROWID,guid,style,service_name) VALUES(70,'synthetic-new-dm',45,'iMessage');
                     INSERT INTO chat_handle_join VALUES(70,99);
                     """)
-                return fx.composer { sends += 1; try fx.send(chat: 70) }
+                return try fx.composer("synthetic-new-dm") { sends += 1; try fx.send(chat: 70) }
             }, verify: { before, deadline in
                 let evidence = try fx.observe(before, deadline); observation = evidence?.observation; return evidence
             }, pause: { _ in })
@@ -196,8 +388,9 @@ struct MessagesConversationWorkerTests {
     @Test func cancellationDuringPreparationPreventsSend() throws {
         let fx = try CreationWorkerFixture()
         var sends = 0, cancelled = false
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in cancelled = true; return fx.composer { sends += 1 } },
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in cancelled = true; return try fx.composer { sends += 1 } },
             verify: fx.observe, isCancelled: { cancelled }, pause: { _ in })
         #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .failed)
         #expect(sends == 0)
@@ -208,19 +401,20 @@ struct MessagesConversationWorkerTests {
         let fx = try CreationWorkerFixture()
         var cancelled = false
         var events: [String] = []
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
             prepare: { _, _ in
                 events.append("prepare")
-                return .init(readEnvelope: {
+                return .init(staged: try fx.route(), readRoute: {
                     events.append("read")
                     if condition == "unavailable" { throw MessagesAXNavigationError.targetDrift }
                     if condition == "cancel" { cancelled = true }
                     let expected = try fx.envelope()
-                    return .init(
+                    return .init(guid: "iMessage;-;+12125550100", envelope: .init(
                         recipientAddresses: condition == "recipient" ? ["+12125550199"] : expected.recipientAddresses,
                         service: condition == "service" ? "SMS" : expected.service,
-                        body: condition == "body" ? nil : expected.body)
-                }, send: { events.append("send") })
+                        body: condition == "body" ? nil : expected.body))
+                }, send: { _, _, _ in events.append("send") })
             }, verify: { _, _ in events.append("verify"); return nil },
             isCancelled: { cancelled }, pause: { _ in })
         let result = sequence.run(deadline: .millisecondsFromNow(5000))
@@ -232,7 +426,8 @@ struct MessagesConversationWorkerTests {
     func expiryDuringPreparationOrEnvelopeReadPreventsSend(duringEnvelopeRead: Bool) throws {
         let fx = try CreationWorkerFixture()
         var events: [String] = []
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: { _ in fx.baseline },
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: { _ in fx.baseline },
             prepare: { _, deadline in
                 func waitForExpiry() {
                     while !deadline.expired {
@@ -241,11 +436,11 @@ struct MessagesConversationWorkerTests {
                 }
                 events.append("prepare")
                 if !duringEnvelopeRead { waitForExpiry() }
-                return .init(readEnvelope: {
+                return .init(staged: try fx.route(), readRoute: {
                     events.append("read")
                     if duringEnvelopeRead { waitForExpiry() }
-                    return try fx.envelope()
-                }, send: { events.append("send") })
+                    return try fx.route()
+                }, send: { _, _, _ in events.append("send") })
             }, verify: { _, _ in events.append("verify"); return nil })
         let result = sequence.run(deadline: .millisecondsFromNow(1000))
         #expect(result.category == .failed)
@@ -256,9 +451,10 @@ struct MessagesConversationWorkerTests {
     @Test func throwingSendIsNeverRepeatedOrConvertedToSuccess() throws {
         let fx = try CreationWorkerFixture()
         var sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
             prepare: { _, _ in
-                fx.composer { sends += 1; try fx.send(); throw WorkerProtocolError.deadlineExpired }
+                try fx.composer { sends += 1; try fx.send(); throw WorkerProtocolError.deadlineExpired }
             }, verify: { before, deadline in observations += 1; return try fx.observe(before, deadline) }, pause: { _ in })
         let result = sequence.run(deadline: .millisecondsFromNow(5000))
         #expect(result.category == .failed)
@@ -269,8 +465,9 @@ struct MessagesConversationWorkerTests {
     @Test func delayedPersistenceRepeatsOnlyReadObservation() throws {
         let fx = try CreationWorkerFixture()
         var sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in fx.composer { sends += 1 } }, verify: { before, deadline in
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in try fx.composer { sends += 1 } }, verify: { before, deadline in
                 observations += 1
                 if observations == 3 { try fx.send() }
                 return try fx.observe(before, deadline)
@@ -282,8 +479,9 @@ struct MessagesConversationWorkerTests {
     @Test func observationLimitLeavesUnverifiedAndNeverResends() throws {
         let fx = try CreationWorkerFixture()
         var sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in fx.composer { sends += 1 } }, verify: { _, _ in
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in try fx.composer { sends += 1 } }, verify: { _, _ in
                 observations += 1; return nil
             }, pause: { _ in })
         #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .failed)
@@ -294,7 +492,7 @@ struct MessagesConversationWorkerTests {
         let fx = try CreationWorkerFixture()
         for cancelled in [false, true] {
             var reads = 0, preparations = 0
-            let sequence = MessagesConversationWorkerSequence(payload: fx.payload,
+            let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
                 readBaseline: { deadline in reads += 1; return try fx.currentBaseline(deadline) },
                 prepare: { _, _ in preparations += 1; throw WorkerProtocolError.cancelled }, verify: fx.observe,
                 isCancelled: { cancelled }, pause: { _ in })
@@ -306,8 +504,9 @@ struct MessagesConversationWorkerTests {
     @Test func cancellationAfterSendDoesNotAcknowledgeOrRetry() throws {
         let fx = try CreationWorkerFixture()
         var cancelled = false, sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in fx.composer { sends += 1; try fx.send(); cancelled = true } },
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in try fx.composer { sends += 1; try fx.send(); cancelled = true } },
             verify: { before, deadline in observations += 1; return try fx.observe(before, deadline) },
             isCancelled: { cancelled }, pause: { _ in })
         #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .failed)
@@ -317,8 +516,9 @@ struct MessagesConversationWorkerTests {
     @Test func ambiguousPersistenceIsTerminalForThisAttempt() throws {
         let fx = try CreationWorkerFixture()
         var sends = 0, observations = 0
-        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, readBaseline: fx.currentBaseline,
-            prepare: { _, _ in fx.composer { sends += 1 } }, verify: { _, _ in
+        let sequence = MessagesConversationWorkerSequence(payload: fx.payload, databasePath: fx.db.path,
+            readBaseline: fx.currentBaseline,
+            prepare: { _, _ in try fx.composer { sends += 1 } }, verify: { _, _ in
                 observations += 1; throw MessagesConversationVerification.Failure.ambiguous
             }, pause: { _ in })
         #expect(sequence.run(deadline: .millisecondsFromNow(5000)).category == .failed)
