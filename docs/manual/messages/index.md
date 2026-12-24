@@ -22,6 +22,7 @@ apple messages
 - [`check-contacts`](./check-contacts.md) — Enumerate AddressBook contacts (count + sample number→name entries).
 - [`check-db`](./check-db.md) — Diagnose Messages chat.db access + required tables.
 - [`conversations`](./conversations.md) — List all conversations: 1:1 chats, named groups, and unnamed groups.
+- [`create-conversation`](./create-conversation.md) — Start an iMessage DM or group by sending one message. Requires --execute to send.
 - [`doctor`](./doctor.md) — One-shot health check: FDA + Accessibility + chat.db + AddressBook diagnostics.
 - [`edit`](./edit.md) — Edit an eligible own sent text part and verify persisted content and history.
 - [`event-streams`](./event-streams/index.md) — Inspect and retire local Messages event journals.

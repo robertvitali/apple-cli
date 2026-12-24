@@ -42,6 +42,22 @@ struct MessagesConversationVerificationTests {
             recipients: recipients.map(MessagesConversationAddress.parse), deadline: .millisecondsFromNow(5000))
     }
 
+    @Test func pendingWorkerReadCannotAcknowledgeBeforeSent() throws {
+        let fx = try fixture(), before = try baseline(fx)
+        try send(fx)
+        func poll() throws -> MessagesConversationVerification.Evidence? {
+            try MessagesConversationVerification.read(databasePath: fx.path, baseline: before,
+                initialText: text, deadline: .millisecondsFromNow(5000), requireUniqueConversation: true, waitForSent: true)
+        }
+        try fx.exec("UPDATE message SET is_sent=0 WHERE ROWID=60")
+        #expect(try poll() == nil)
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try read(fx, before) }
+        try fx.exec("UPDATE message SET error=1 WHERE ROWID=60")
+        #expect(throws: MessagesConversationVerification.Failure.invalidObservation) { try poll() }
+        try fx.exec("UPDATE message SET is_sent=1,error=0 WHERE ROWID=60")
+        #expect(try poll()?.messageRowid == 60)
+    }
+
     private func send(_ fx: ChatFixture, id: Int = 60, chat: Int = 3) throws {
         try fx.exec("""
             INSERT INTO message(ROWID,guid,text,is_from_me,is_sent,error,service)

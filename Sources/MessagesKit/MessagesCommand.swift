@@ -16,7 +16,7 @@ public struct MessagesCommand: ParsableCommand {
         abstract: "iMessage / SMS — send, read, search.",
         subcommands: [
             Recent.self, Send_.self, FindContact.self, Chats.self, Search.self,
-            Conversations.self, MessagesPreviewCreation.self, ResolveGroup.self, History.self, Get.self,
+            Conversations.self, MessagesPreviewCreation.self, MessagesConversationCreate.self, ResolveGroup.self, History.self, Get.self,
             MessagesWatch.self, MessagesEventStreams.self,
             Reaction.self, Reply.self, MessagesAttachment.self, MessagesEdit.self, MessagesAutomation.self,
             CheckAvailability.self, CheckDB.self, CheckContacts.self, CheckAddressBook.self,

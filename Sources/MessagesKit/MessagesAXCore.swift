@@ -743,6 +743,38 @@ final class LiveAXElement: MessagesAXElement {
         guard status == .success else { throw MessagesAXNavigationError.axFailure }
     }
 
+    /// A hidden label can remain in AXChildren after the active service changes.
+    /// Check that the live application still displays this element at its center.
+    func isDisplayed(in application: LiveAXElement, deadline: WorkerDeadline) throws -> Bool {
+        func read<T>(_ name: String, _ type: AXValueType, into value: inout T) throws {
+            guard let raw = try attribute(name, deadline: deadline),
+                  CFGetTypeID(raw) == AXValueGetTypeID(),
+                  AXValueGetType(raw as! AXValue) == type,
+                  withUnsafeMutablePointer(to: &value, { AXValueGetValue(raw as! AXValue, type, $0) }) else {
+                throw MessagesAXNavigationError.unknownAXValue
+            }
+        }
+        var origin = CGPoint.zero, size = CGSize.zero
+        try read(kAXPositionAttribute, .cgPoint, into: &origin)
+        try read(kAXSizeAttribute, .cgSize, into: &size)
+        let x = Float(origin.x + size.width / 2), y = Float(origin.y + size.height / 2)
+        guard x.isFinite, y.isFinite, size.width > 0, size.height > 0 else { return false }
+        var hit: AXUIElement?
+        try application.prepare(deadline)
+        let status = AXUIElementCopyElementAtPosition(application.element, x, y, &hit)
+        try checkMessagesAXDeadline(deadline)
+        guard status == .success, let hit else { return false }
+        return sameIdentity(as: LiveAXElement(element: hit))
+    }
+
+    func focusForComposition(deadline: WorkerDeadline) throws {
+        try prepareMutation(deadline)
+        guard AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+            throw MessagesAXNavigationError.axFailure
+        }
+        try checkMessagesAXDeadline(deadline)
+    }
+
     func setValue(_ value: String, deadline: WorkerDeadline) throws {
         try setValue(value, latestStart: deadline, deadline: deadline)
     }

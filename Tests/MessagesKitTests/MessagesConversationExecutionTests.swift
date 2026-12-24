@@ -61,6 +61,15 @@ struct MessagesConversationExecutionTests {
         #expect(contactReads == 1)
     }
 
+    @Test func executionRefusesPreviewOnlyDestinationsBeforeHandoff() throws {
+        let fx = try fixture()
+        for input in [["alice@example.com"], ["+12125550101", "+12125550102"]] {
+            let attempt = session(fx, inputs: input)
+            #expect(throws: (any Error).self) { try attempt.action().resolve() }
+            #expect(attempt.validationFailure == (input.count == 1 ? .unsupportedRoute : .existingGroup))
+        }
+    }
+
     @Test func pendingJournalBlocksResolutionInRealLauncher() throws {
         let fx = try fixture(), root = try scratch.directory().appendingPathComponent("journal").path
         let seed = try session(fx).action().resolve()
@@ -109,6 +118,19 @@ struct MessagesConversationExecutionTests {
         let response = try ack()
         #expect(try action.verify(resolved, response, context()) != nil)
         try fx.exec(replacement)
+        #expect(try action.verify(resolved, response, context()) == nil)
+        #expect(operation.verifiedEvidence == nil)
+    }
+
+    @Test func duplicateConversationAfterWorkerAckVetoesSuccess() throws {
+        let fx = try fixture(), operation = session(fx), action = operation.action()
+        let resolved = try action.resolve()
+        try send(fx)
+        let response = try ack()
+        try fx.exec("""
+            INSERT INTO chat(ROWID,guid,style,service_name) VALUES(70,'synthetic-copy',45,'iMessage');
+            INSERT INTO chat_handle_join VALUES(70,1);
+            """)
         #expect(try action.verify(resolved, response, context()) == nil)
         #expect(operation.verifiedEvidence == nil)
     }

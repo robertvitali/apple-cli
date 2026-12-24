@@ -29,6 +29,7 @@ enum MessagesConversationVerification {
 
     static func read(databasePath: String, baseline: MessagesConversationBaseline.Snapshot,
                      initialText: String, deadline: WorkerDeadline,
+                     requireUniqueConversation: Bool = false, waitForSent: Bool = false,
                      isCancelled: @escaping () -> Bool = { false }) throws -> Evidence? {
         func checkpoint() throws {
             if isCancelled() { throw WorkerProtocolError.cancelled }
@@ -60,6 +61,7 @@ enum MessagesConversationVerification {
                         rows.append(row)
                     }
                 var result: Evidence?
+                var pending = false
                 for row in rows {
                     try checkpoint()
                     guard case .integer(let id)? = row.values["id"], id > baseline.maximumMessageRowid,
@@ -72,8 +74,12 @@ enum MessagesConversationVerification {
                     let matches = try matchesInitialText(row, initialText, schema: schema)
                     try checkpoint()
                     guard matches else { continue }
-                    guard case .integer(1)? = row.values["is_sent"],
-                          case .integer(0)? = row.values["error"] else { throw Failure.invalidObservation }
+                    guard case .integer(0)? = row.values["error"] else { throw Failure.invalidObservation }
+                    if waitForSent, row.values["is_sent"] == .integer(0) {
+                        pending = true
+                    } else if row.values["is_sent"] != .integer(1) {
+                        throw Failure.invalidObservation
+                    }
                     let messageGUID = try guid(row.values["guid"], schema: schema)
                     guard try MessagesConversationStore.hasUniqueOwner(messageGUID, in: .message, rowid: id, schema: schema, scope: scope) else {
                         throw Failure.invalidObservation
@@ -102,6 +108,13 @@ enum MessagesConversationVerification {
                                       conversation: conversation, observation: observation)
                 }
                 if let result {
+                    // Check membership and the saved message under one pinned snapshot.
+                    if requireUniqueConversation {
+                        let fresh = try MessagesConversationBaseline.read(in: scope, recipients: baseline.requestedRecipients)
+                        guard fresh.matchingConversations.count == 1,
+                              fresh.matchingConversations.first?.hasSameIdentity(as: result.conversation) == true
+                        else { throw Failure.ambiguous }
+                    }
                     // Native handle resolution can narrow a group or select another service.
                     // Even a failed or pending attempt could be ours while a concurrent send succeeds.
                     for row in rows where row.values["id"] != .integer(result.messageRowid)
@@ -111,7 +124,8 @@ enum MessagesConversationVerification {
                     }
                 }
                 try checkpoint()
-                return result
+                // Only the worker may wait for a pending row. It polls this read, never Send.
+                return pending ? nil : result
             }
     }
 

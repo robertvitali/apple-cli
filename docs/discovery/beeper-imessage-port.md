@@ -466,9 +466,13 @@ support or live reliability.
     In a macOS 27.2 composer fixture, an account lookup that resolved only part
     of a group still supplied the remaining handles to conversation lookup.
     The composer installed that conversation and reached its send-alert check.
-    A pre-existing chat could bypass handle lookup entirely. Verify the selected
-    conversation's complete membership and service at handoff, even when the
-    displayed recipients matched before the press.
+    A pre-existing chat could bypass handle lookup entirely. For new conversations,
+    require a unique iMessage phone suggestion for each address. Recheck the
+    full visible roster, service placeholder, text, focus and database before
+    Send. Messages can still narrow the group or switch transport internally.
+    Check the saved outgoing row and complete membership afterward. On failure,
+    report uncertainty and never resend. Suggest manual Undo Send only for an
+    identified incorrect message while it remains eligible.
     With unknown-sender filtering enabled and the selected chat filtered, the
     installed composer calls IMChat before showing its send alert. In a fixture,
     IMChat requested that the selected chat’s filter be cleared and the chat

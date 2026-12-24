@@ -96,6 +96,14 @@ struct MessagesConversationCommandTests {
         return (try #require(JSONSerialization.jsonObject(with: stdout.data) as? [String: Any]), code)
     }
 
+    @Test func creationIsPublicAndRequiresExplicitExecution() throws {
+        let args = ["create-conversation", "--service", "imessage", "--recipient", "+12125550100",
+                    "--message", "apple-cli-test creation"]
+        let parsed = try #require(try MessagesCommand.parseAsRoot(args + ["--execute"]) as? MessagesConversationCreate)
+        #expect(parsed.global.execute)
+        #expect(throws: (any Error).self) { try MessagesCommand.parseAsRoot(args + ["--experimental-ui-handoff"]) }
+    }
+
     @Test func initialTextAndExplicitServiceAreRequiredAndTextFlagIsDistinct() throws {
         #expect(throws: (any Error).self) { try MessagesConversationCreate.parse(["--recipient", "+12125550100"]) }
         let parsed = try command(["--text", "--dry-run"])
@@ -127,7 +135,7 @@ struct MessagesConversationCommandTests {
             calls.withLock { $0 += 1 }
             return .requestNotSent("pending-operation-exists:synthetic")
         })
-        for flags in [[], ["--experimental-ui-handoff"]] {
+        for flags in [[], ["--execute"]] {
             let result = try run(command(flags, recipients: ["Alice"]), path: "/synthetic-missing", dependencies: deps,
                 contacts: { _ in Issue.record("read before lease resolution"); return [] })
             #expect(result.0["ok"] as? Bool == false)
@@ -142,7 +150,7 @@ struct MessagesConversationCommandTests {
             let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { _ in
                 observed ? .observedState(operationID: UUID(), verification: "synthetic") : .alreadyInDesiredState("synthetic")
             })
-            let result = try run(command(["--experimental-ui-handoff"]), path: fx.path, dependencies: deps)
+            let result = try run(command(["--execute"]), path: fx.path, dependencies: deps)
             #expect(result.0["ok"] as? Bool == false)
             #expect(result.1 != nil)
             #expect(result.0["data"] == nil)
@@ -172,7 +180,7 @@ struct MessagesConversationCommandTests {
             let verification = try #require(try action.verify(resolved, response, context))
             return .observedState(operationID: id, verification: verification)
         })
-        let result = try run(command(["--experimental-ui-handoff"]), path: fx.path, dependencies: deps)
+        let result = try run(command(["--execute"]), path: fx.path, dependencies: deps)
         #expect(result.0["ok"] as? Bool == true)
         let data = try #require(result.0["data"] as? [String: Any])
         #expect(data["message_rowid"] as? Int == 60)
@@ -191,13 +199,16 @@ struct MessagesConversationCommandTests {
             do { _ = try action.resolve(); Issue.record("ambiguous plan resolved") } catch { }
             return .requestNotSent("synthetic")
         })
-        for flags in [["--dry-run"], ["--experimental-ui-handoff"]] {
+        for flags in [["--dry-run"], ["--execute"]] {
             let result = try run(command(flags, recipients: ["Alice Example"]), path: "/synthetic-missing",
                                  dependencies: deps, contacts: { _ in records })
             #expect(result.0["ok"] as? Bool == true)
             let data = try #require(result.0["data"] as? [String: Any])
             #expect(data["executed"] as? Bool == false)
             let unresolved = try #require(data["unresolved_recipients"] as? [[String: Any]])
+            for key in ["message_rowid", "message_guid", "chat_guid", "operation_id"] {
+                #expect(data[key] == nil)
+            }
             #expect(unresolved.count == 1)
             #expect((unresolved[0]["candidates"] as? [[String: Any]])?.count == 2)
             #expect(data["chat_rowid"] == nil)
@@ -209,7 +220,7 @@ struct MessagesConversationCommandTests {
             do { _ = try action.resolve(); Issue.record("sandbox violation resolved") } catch { }
             return .requestNotSent("synthetic")
         })
-        for flags in [["--dry-run", "--test-mode"], ["--experimental-ui-handoff", "--test-mode"]] {
+        for flags in [["--dry-run", "--test-mode"], ["--execute", "--test-mode"]] {
             let result = try run(command(flags), path: "/synthetic-missing", dependencies: deps)
             let error = try #require(result.0["error"] as? [String: Any])
             #expect(error["type"] as? String == "safety_violation")
@@ -223,7 +234,7 @@ struct MessagesConversationCommandTests {
         let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { _ in
             .childRefusedOrFailed(marker)
         })
-        let result = try run(command(["--experimental-ui-handoff"]), path: "/synthetic-missing", dependencies: deps)
+        let result = try run(command(["--execute"]), path: "/synthetic-missing", dependencies: deps)
         #expect(result.0["ok"] as? Bool == false)
         #expect(!String(describing: result.0).contains(marker))
         let preview = try run(command(["--dry-run"], recipients: ["Alice"]), path: "/synthetic-missing", contacts: { _ in
@@ -238,7 +249,7 @@ struct MessagesConversationCommandTests {
             do { _ = try action.resolve(); Issue.record("invalid recipient produced a handoff binding") } catch { }
             return .requestNotSent("synthetic-input-refusal")
         })
-        for flags in [["--dry-run"], ["--experimental-ui-handoff"]] {
+        for flags in [["--dry-run"], ["--execute"]] {
             let result = try run(command(flags, recipients: [input]), path: "/synthetic-unavailable",
                 dependencies: deps, contacts: { _ in
                     [.init(fullName: "Alice Example", nickname: "", rawAddress: "+12125550100 ext 42")]
@@ -260,7 +271,7 @@ struct MessagesConversationCommandTests {
         })
         for (addresses, text) in [( ["+12125550100"], String(repeating: String(Unicode.Scalar(UInt8(92))), count: 2048)),
                                    (recipients, "apple-cli-test initial")] {
-            for flags in [["--dry-run"], ["--experimental-ui-handoff"]] {
+            for flags in [["--dry-run"], ["--execute"]] {
                 let result = try run(command(flags, recipients: addresses, message: text),
                                      path: fx.path, dependencies: deps)
                 let error = try #require(result.0["error"] as? [String: Any])

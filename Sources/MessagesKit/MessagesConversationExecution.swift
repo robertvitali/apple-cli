@@ -1,4 +1,5 @@
 import AppleKit
+import Foundation
 
 /// One synchronous parent session. WorkerLauncher owns the lease and pending gate;
 /// constructing this object performs no contact, database, journal or UI work.
@@ -8,7 +9,7 @@ final class MessagesConversationExecution {
     /// Closed, value-free classifications survive launcher refusal without
     /// retaining dependency diagnostics, recipient values or filesystem paths.
     enum ValidationFailure: Error {
-        case invalidInput, sandboxViolation, invalidPayload
+        case invalidInput, sandboxViolation, invalidPayload, unsupportedRoute, existingGroup
 
         static func classify(_ error: any Error) -> Self? {
             if let failure = error as? Self { return failure }
@@ -74,7 +75,7 @@ final class MessagesConversationExecution {
                     try self.checkpoint(context)
                     guard let evidence = try MessagesConversationVerification.read(databasePath: self.databasePath,
                         baseline: resolved.baseline, initialText: resolved.request.initialText,
-                        deadline: self.boundedDeadline(context),
+                        deadline: self.boundedDeadline(context), requireUniqueConversation: true,
                         isCancelled: { self.isCancelled() || context.isCancelled }),
                           try evidence.resultDigest() == workerDigest else { return nil }
                     try self.checkpoint(context)
@@ -106,6 +107,19 @@ final class MessagesConversationExecution {
                 isCancelled: { self.isCancelled() || context.isCancelled })
             try checkpoint(context)
             let request = try MessagesConversationRequest(plan: plan, baseline: baseline)
+            guard !request.initialText.unicodeScalars.contains("\u{fffc}"),
+                  plan.recipients.allSatisfy({ recipient in
+                      let candidate = recipient.candidate
+                      guard candidate.address.kind == .phone else { return false }
+                      guard let name = candidate.matchedOn else { return true }
+                      return name.caseInsensitiveCompare(recipient.input.trimmingCharacters(in: .whitespaces)) == .orderedSame
+                  }) else { throw ValidationFailure.unsupportedRoute }
+            guard !plan.isGroup || baseline.matchingConversations.isEmpty else {
+                throw ValidationFailure.existingGroup
+            }
+            guard plan.isGroup || baseline.matchingConversations.count <= 1 else {
+                throw ValidationFailure.unsupportedRoute
+            }
             let action = try MessagesConversationBinding(request).resolvedAction()
             try checkpoint(context)
             resolution = Resolution(baseline: baseline, request: request, action: action)

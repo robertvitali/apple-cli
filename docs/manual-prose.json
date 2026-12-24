@@ -73,6 +73,20 @@
     ],
     "notes": "Pages default to 100 rows and accept limits from 1 to 1000. Ordering is by normalized last activity, then chat ROWID; `--order desc` is the default and `--order asc` reverses it. Chat metadata and participant addresses are read for the conversations on the requested page. Pass the returned `next_cursor` unchanged with the same order; null means there is no next page in this traversal. Cursors are limited to 4 KiB and are bound to the operation and ordering. The first page records the highest message and chat ROWIDs. Later pages exclude higher ROWIDs regardless of date, and only messages within the bound contribute to activity. An insert that reuses a deleted ROWID within either bound can affect later pages. Each invocation reads a fresh snapshot, so edits, deletions and changed memberships can still affect later pages; this is not an immutable snapshot or event replay. The result limit does not bound database snapshot or discovery scan cost. Missing required schema or failed queries are errors rather than empty results. Reads do not drive Messages UI or mark conversations read."
   },
+  "apple messages create-conversation": {
+    "description": "Start a direct conversation or group with one initial iMessage. Preview the addresses first. To send, replace `--dry-run` with `--execute`. Sending requires Accessibility access and one frontmost Messages window with an empty draft.",
+    "examples": [
+      {
+        "title": "Check a direct conversation without sending",
+        "command": "apple messages create-conversation --recipient +12125550100 --service imessage --message 'Hello' --dry-run"
+      },
+      {
+        "title": "Check a group without sending",
+        "command": "apple messages create-conversation --recipient +12125550100 --recipient +12125550101 --service imessage --message 'Hello everyone' --dry-run"
+      }
+    ],
+    "notes": "The preview accepts contact names, emails and international phone numbers. Execution requires phone numbers or exact contact names that resolve uniquely to phone numbers. A single existing DM can be reused. Select an existing group with `messages resolve-group`. In the test sandbox, use one allowed recipient and labeled text.\n\nThe command selects one matching mobile iMessage suggestion per phone number. It checks the full list, iMessage placeholder and exact text before Send. Unrecognized layouts or missing suggestions stop the command. Leave Messages alone while it runs. Messages can still drop a recipient, use another service or change a filtered conversation during submission. A failed command may leave a draft or a sent message. Do not resend. Inspect Messages and `messages automation status`. If you identify an incorrect outgoing message, use Undo Send in Messages immediately if it is still available.\n\nCheck `data.executed` even when `ok` is true. A dry run returns a preview, and an unresolved address can return `unresolved_recipients` even with `--execute`. Both return `executed: false` without sending. Only a verified send returns `executed: true` with `chat_guid`, `chat_rowid`, `message_guid` and `message_rowid`. The local database verifies the saved message and conversation membership. This does not establish delivery to another device or who created the conversation."
+  },
   "apple messages preview-creation": {
     "description": "Check the addresses and initial text for a proposed iMessage conversation. Repeat `--recipient` for a group. This read-only command never opens a composer, creates a chat or sends a message. It refuses `--execute` unless `--dry-run` also appears.",
     "examples": [

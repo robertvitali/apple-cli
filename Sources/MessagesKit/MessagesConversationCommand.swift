@@ -78,6 +78,10 @@ struct MessagesCreationInput: ParsableArguments {
             return .safetyViolation("sandboxed creation requires labeled text and one allowed recipient", sandbox: true)
         case .invalidInput:
             return .validation("creation requires 1–32 distinct valid recipients, nonblank text within 2,048 UTF-8 bytes, and --service imessage")
+        case .unsupportedRoute:
+            return .validation("Use plain text and a unique DM or new group with exact contact names or international phone numbers. Check addresses with preview-creation.")
+        case .existingGroup:
+            return .validation("This group already exists. Use messages resolve-group and select the intended conversation.")
         case .invalidPayload:
             return .validation("creation request is invalid or exceeds the combined 4,096-byte encoded payload limit; shorten the message or reduce recipient data")
         case nil:
@@ -144,15 +148,25 @@ struct MessagesCreationInput: ParsableArguments {
     }
 }
 
-/// Kept unregistered until the native creation adapter and registry qualify.
 struct MessagesConversationCreate: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "create",
-        abstract: "Send initial iMessage text to exact recipients and report the observed conversation.")
+    static let configuration = CommandConfiguration(commandName: "create-conversation",
+        abstract: "Start an iMessage DM or group by sending one message. Requires --execute to send.",
+        discussion: """
+        Preview with --dry-run. Check the addresses and use --execute to send. Repeat --recipient
+        for a group. Execution requires full international phone numbers or exact contact names that resolve
+        to them. An existing unique DM may be reused. Use resolve-group for existing groups.
+        Open Messages in front with one empty message field and grant Accessibility access.
+        Leave Messages alone during the command. Messages can
+        change the recipients or service after the last check. A failure may leave a draft or
+        a sent message. Do not resend. Check the saved conversation and automation status.
+        If you confirm the wrong message was sent, use Undo Send in Messages if still eligible.
+        Check data.executed even when ok is true. A preview or unresolved recipient list
+        returns executed=false without sending. Only executed=true identifies a verified
+        saved message and chat. It cannot establish delivery or who created the chat.
+        """)
     @OptionGroup var input: MessagesCreationInput
     var global: GlobalOptions { input.global }
     var message: String { input.message }
-    @Flag(name: .customLong("experimental-ui-handoff"), help: "Allow one bounded native initial send.")
-    var experimentalUIHandoff = false
 
     func run() throws {
         try run(dependencies: .live, databasePath: ChatDB.defaultPath(), loadContacts: MessagesCreationInput.loadRawContacts)
@@ -169,8 +183,8 @@ struct MessagesConversationCreate: ParsableCommand {
                                       isCancelled: isCancelled, loadContacts: loadContacts)
                 return
             }
-            guard experimentalUIHandoff else {
-                throw AppleError.validation("pass --experimental-ui-handoff to execute an initial send")
+            guard global.execute else {
+                throw AppleError.validation("Preview with --dry-run or pass --execute to send the initial iMessage.")
             }
             // No authoritative contact or database read happens before the
             // launcher's lease and pending-operation gate call resolveWithContext.
@@ -208,11 +222,13 @@ struct MessagesConversationCreate: ParsableCommand {
         }
     }
 
-    private static let uncertainMessage = "Initial send was not verified; it may have occurred. Check messages automation status and recover any pending operation before retrying."
+    private static let uncertainMessage = "Initial send was not verified. Do not resend. "
+        + "Check recent outgoing messages, recipients, service, text and 'apple messages automation status'. "
+        + "If you confirm an incorrect outgoing message, use Undo Send in Messages immediately if still eligible. "
+        + "Check the exact message first. Recovery does not undo a send."
 
     private struct SuccessOutput: Encodable {
         let action = "messages-conversations-create"
-        let experimental = true
         let executed = true
         let dry_run = false
         let chat_rowid: Int64
