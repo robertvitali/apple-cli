@@ -20,6 +20,67 @@ struct MessagesEditEditorOwnership {
         let confirm: any MessagesAXElement
         let cancel: any MessagesAXElement
     }
+    /// A fresh parent chain must agree with any preview already classified
+    /// by this editor ownership check, including its initial predicate pass.
+    private final class PreviewEvidence {
+        struct Path {
+            let item: any MessagesAXElement
+            let role: String
+            let link: any MessagesAXElement
+            let bubble: any MessagesAXElement
+            let transcript: any MessagesAXElement
+        }
+        private var paths: [Path] = []
+
+        // A linked walk cannot grant a new exemption. Keep only the items
+        // and ancestor edges proved in the most recent physical window scan.
+        struct WindowScan {
+            var items: [any MessagesAXElement] = []
+            var ancestry: [(child: any MessagesAXElement, parent: any MessagesAXElement)] = []
+
+            func recheck(transcript: (any MessagesAXElement)?, window: any MessagesAXElement,
+                         limit: Int, deadline: WorkerDeadline) throws {
+                guard let transcript, ancestry.first?.child.sameIdentity(as: transcript) == true,
+                      ancestry.last?.parent.sameIdentity(as: window) == true else {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+                for (child, parent) in ancestry {
+                    try checkMessagesAXDeadline(deadline)
+                    guard let live = try child.parent(deadline: deadline), live.sameIdentity(as: parent) else {
+                        throw MessagesAXNavigationError.targetDrift
+                    }
+                    let children = try parent.children(limit: limit, deadline: deadline)
+                    guard children.count <= limit, children.filter({ $0.sameIdentity(as: child) }).count == 1 else {
+                        throw MessagesAXNavigationError.targetDrift
+                    }
+                }
+            }
+        }
+        var scan = WindowScan()
+
+        func recorded(_ item: any MessagesAXElement, deadline: WorkerDeadline) throws -> Path? {
+            try paths.first { prior in
+                try checkMessagesAXDeadline(deadline)
+                return prior.item.sameIdentity(as: item)
+            }
+        }
+
+        func observe(_ path: Path, limit: Int, deadline: WorkerDeadline) throws {
+            if let prior = try recorded(path.item, deadline: deadline) {
+                guard path.role == prior.role, prior.link.sameIdentity(as: path.link),
+                      prior.bubble.sameIdentity(as: path.bubble),
+                      prior.transcript.sameIdentity(as: path.transcript) else {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+                return
+            }
+            guard paths.count < limit else { throw MessagesAXNavigationError.traversalLimit }
+            paths.append(path)
+        }
+    }
+    private let previews = PreviewEvidence()
+
+
     let navigator: MessagesAXNavigator
     let editTitle: String
     let confirmTitle: String
@@ -58,10 +119,10 @@ struct MessagesEditEditorOwnership {
         guard try navigator.uniqueRootWindow(process: process, deadline: deadline).sameIdentity(as: window) else {
             throw MessagesAXNavigationError.targetDrift
         }
-        let requireClosed = closureInspector(after: token, deadline: deadline)
+        let requireClosed = closureInspector(after: token, window: window, transcript: expectedTranscript, deadline: deadline)
         let unsafe = try collectCheckingDraftAttachments(window: window, expectedTranscript: expectedTranscript,
-                                                       deadline: deadline, nestedInspection: requireClosed) { node, role, identifier in
-            try isEditorOrDraft(node, role: role, identifier: identifier, after: token, deadline: deadline)
+                                                       deadline: deadline, nestedInspection: requireClosed) { node, role, identifier, transcript in
+            try isEditorOrDraft(node, role: role, identifier: identifier, window: window, transcript: transcript, after: token, deadline: deadline)
         }
         guard unsafe.isEmpty else { throw MessagesAXNavigationError.targetDrift }
         try navigator.checkProcess(process, deadline: deadline)
@@ -71,10 +132,11 @@ struct MessagesEditEditorOwnership {
         try checkMessagesAXDeadline(deadline)
     }
 
-    private func closureInspector(after token: Token?, deadline: WorkerDeadline) -> MessagesAXNavigator.InspectNode? {
+    private func closureInspector(after token: Token?, window: any MessagesAXElement,
+                                  transcript: (any MessagesAXElement)?, deadline: WorkerDeadline) -> MessagesAXNavigator.InspectNode? {
         token.map { token in
             { node, role, identifier in
-                if try self.isEditorOrDraft(node, role: role, identifier: identifier, after: token, deadline: deadline) {
+                if try self.isEditorOrDraft(node, role: role, identifier: identifier, window: window, transcript: transcript, after: token, deadline: deadline) {
                     throw MessagesAXNavigationError.targetDrift
                 }
                 if identifier == "messageBodyField", role != "AXTextField" && role != "AXTextArea" {
@@ -85,6 +147,7 @@ struct MessagesEditEditorOwnership {
     }
 
     private func isEditorOrDraft(_ node: any MessagesAXElement, role: String, identifier: String?,
+                                 window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
                                  after token: Token?, deadline: WorkerDeadline) throws -> Bool {
         if let token, node.sameIdentity(as: token.field) || node.sameIdentity(as: token.confirm)
             || node.sameIdentity(as: token.cancel) { return true }
@@ -102,7 +165,8 @@ struct MessagesEditEditorOwnership {
         if role == "AXTextField", try node.subrole(deadline: deadline) == "AXSearchField" {
             return try !node.bodyTextSnapshot(deadline: deadline).provenEmpty
         }
-        return true
+        return try !isLinkPreview(node, role: role, identifier: identifier, window: window,
+                                  transcript: transcript, deadline: deadline)
     }
 
     /// The same child-only scan supplies transcript identity and empty composers.
@@ -112,7 +176,7 @@ struct MessagesEditEditorOwnership {
         inspectEdge: ((any MessagesAXElement, any MessagesAXElement) throws -> Void)? = nil,
         nestedInspection: MessagesAXNavigator.InspectNode? = nil,
         onReadFailure: ((MessagesAXNavigator.TraversalRead) -> Void)? = nil,
-        matching predicate: (any MessagesAXElement, String, String?) throws -> Bool
+        matching predicate: (any MessagesAXElement, String, String?, (any MessagesAXElement)?) throws -> Bool
     ) throws -> [any MessagesAXElement] {
         var transcripts: [any MessagesAXElement] = []
         var emptyComposers: [any MessagesAXElement] = []
@@ -122,7 +186,7 @@ struct MessagesEditEditorOwnership {
             if (role == "AXGroup" || role == "AXCollection") && identifier == "TranscriptCollectionView" {
                 transcripts.append(node)
             }
-            let matched = try predicate(node, role, identifier)
+            let matched = try predicate(node, role, identifier, expectedTranscript ?? transcripts.first)
             // Each caller's predicate checks composer text before returning false.
             if identifier == "messageBodyField" {
                 guard role == "AXTextField" || role == "AXTextArea" else {
@@ -132,10 +196,14 @@ struct MessagesEditEditorOwnership {
             }
             return matched
         }
-        try refuseObservedDraft(in: graph, window: window, transcript: expectedTranscript, deadline: deadline)
-        guard !emptyComposers.isEmpty else { return matches }
+        // Before navigation only a unique transcript from this physical window
+        // scan can establish a preview. General attachments still require a route.
         var draftComposers: [any MessagesAXElement] = []
         do {
+            guard transcripts.count <= 1 else { throw MessagesAXNavigationError.targetDrift }
+            let history = expectedTranscript ?? transcripts.first
+            try refuseObservedDraft(in: graph, window: window, transcript: history, deadline: deadline)
+            guard !emptyComposers.isEmpty else { return matches }
             if let expectedTranscript {
                 guard transcripts.count == 1, let transcript = transcripts.first else {
                     throw MessagesAXNavigationError.targetDrift
@@ -151,7 +219,9 @@ struct MessagesEditEditorOwnership {
             }
             for composer in emptyComposers {
                 try checkMessagesAXDeadline(deadline)
-                if try composerHasAttachmentEvidence(composer, window: window, transcript: expectedTranscript, inspect: nestedInspection, deadline: deadline) {
+                if try composerHasAttachmentEvidence(composer, window: window, transcript: history,
+                                                     previewOnly: expectedTranscript == nil,
+                                                     inspect: nestedInspection, deadline: deadline) {
                     draftComposers.append(composer)
                 }
             }
@@ -182,11 +252,62 @@ struct MessagesEditEditorOwnership {
         return lower.contains("attachment") || lower.contains("filetransfer")
     }
 
+    // Fresh parent reads cannot undo a conflicting edge from this scan.
+    // Require one physical path all the way back to the scanned window.
+    private func validatePreviewPaths(in graph: MessagesAXNavigator.ChildGraph,
+                                      window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
+                                      deadline: WorkerDeadline) throws {
+        var scan = PreviewEvidence.WindowScan()
+        for index in graph.nodes.indices {
+            let item = graph.nodes[index]
+            // Every anonymous text area depends on the preview exception.
+            // A fresh, valid link cannot replace a missing recorded edge.
+            let prior = try previews.recorded(item.element, deadline: deadline)
+            if let prior, prior.role != item.role { throw MessagesAXNavigationError.targetDrift }
+            guard item.role == "AXImage" || item.role == "AXTextArea" else { continue }
+            if prior == nil && (item.role == "AXImage" || item.identifier?.isEmpty == false) {
+                let linked = graph.parents[index]?.contains { graph.nodes[$0].role == "AXLink" } == true
+                if !linked {
+                    guard let parent = try item.element.parent(deadline: deadline),
+                          try parent.role(deadline: deadline) == "AXLink" else { continue }
+                }
+            }
+            let link = try graph.requireParent(of: index, deadline: deadline)
+            let bubble = try graph.requireParent(of: link, deadline: deadline)
+            let root = try graph.requireParent(of: bubble, deadline: deadline)
+            guard let transcript, graph.nodes[root].element.sameIdentity(as: transcript),
+                  graph.nodes[bubble].role == "AXGroup",
+                  graph.nodes[link].role == "AXLink",
+                  try isLinkPreview(item.element, role: item.role, identifier: item.identifier,
+                                    window: window, transcript: transcript,
+                                    recordedLink: graph.nodes[link].element,
+                                    recordedBubble: graph.nodes[bubble].element, deadline: deadline) else {
+                throw MessagesAXNavigationError.targetDrift
+            }
+            scan.items.append(item.element)
+            if scan.ancestry.isEmpty {
+                var current = root
+                var visited = Set<Int>()
+                while current != 0 {
+                    guard visited.insert(current).inserted else { throw MessagesAXNavigationError.targetDrift }
+                    let parent = try graph.requireParent(of: current, deadline: deadline)
+                    scan.ancestry.append((graph.nodes[current].element, graph.nodes[parent].element))
+                    current = parent
+                }
+                guard graph.nodes[0].element.sameIdentity(as: window) else {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+            }
+        }
+        previews.scan = scan
+    }
+
     private func refuseObservedDraft(in graph: MessagesAXNavigator.ChildGraph,
                                      window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
                                      deadline: WorkerDeadline) throws {
+        try validatePreviewPaths(in: graph, window: window, transcript: transcript, deadline: deadline)
         let roots = graph.nodes.indices.filter { graph.nodes[$0].identifier == "messageBodyField" }
-        guard !roots.isEmpty, graph.nodes.contains(where: { attachment($0.role, $0.identifier) }) else { return }
+        guard !roots.isEmpty else { return }
         let transcriptIndex = transcript.flatMap { retained in
             graph.nodes.firstIndex { $0.element.sameIdentity(as: retained) }
         }
@@ -203,7 +324,7 @@ struct MessagesEditEditorOwnership {
                 if index != transcriptIndex {
                     let parent = try graph.requireParent(of: index, deadline: deadline)
                     if attachment(node.role, node.identifier) {
-                        guard try isTranscriptAttachment(node.element, graph.nodes[parent].element,
+                        guard try isTranscriptAttachment(node, graph.nodes[parent],
                                                          window: window, transcript: transcript,
                                                          deadline: deadline) else {
                             throw MessagesAXNavigationError.targetDrift
@@ -212,6 +333,9 @@ struct MessagesEditEditorOwnership {
                 }
             } else {
                 guard ordinary.insert(index).inserted else { continue }
+                if node.role == "AXTextArea", node.identifier?.isEmpty != false {
+                    throw MessagesAXNavigationError.targetDrift
+                }
                 if attachment(node.role, node.identifier) {
                     for root in roots {
                         try checkMessagesAXDeadline(deadline)
@@ -233,9 +357,84 @@ struct MessagesEditEditorOwnership {
     }
 
 
-    private func isTranscriptAttachment(_ item: any MessagesAXElement, _ parent: any MessagesAXElement,
+    // Messages exposes a read-only excerpt and thumbnail beneath the link
+    // in a transcript bubble. A link from the composer alone proves nothing.
+    private func isLinkPreview(_ item: any MessagesAXElement, role: String, identifier: String?,
+                               window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
+                               recordedLink: (any MessagesAXElement)? = nil,
+                               recordedBubble: (any MessagesAXElement)? = nil,
+                               deadline: WorkerDeadline) throws -> Bool {
+        guard let transcript, role == "AXTextArea" || role == "AXImage",
+              identifier?.isEmpty != false, try item.role(deadline: deadline) == role,
+              try item.identifier(deadline: deadline) == identifier,
+              try item.valueSettable(deadline: deadline) == false,
+              let link = try item.parent(deadline: deadline), try link.role(deadline: deadline) == "AXLink",
+              recordedLink?.sameIdentity(as: link) != false,
+              try link.valueSettable(deadline: deadline) == false,
+              let bubble = try link.parent(deadline: deadline), try bubble.role(deadline: deadline) == "AXGroup",
+              recordedBubble?.sameIdentity(as: bubble) != false,
+              let parent = try bubble.parent(deadline: deadline), parent.sameIdentity(as: transcript),
+              try transcript.identifier(deadline: deadline) == "TranscriptCollectionView",
+              let pid = try window.processIdentifier(deadline: deadline), pid > 0 else { return false }
+        for node in [item, link, bubble, transcript] {
+            try checkMessagesAXDeadline(deadline)
+            guard try node.processIdentifier(deadline: deadline) == pid,
+                  let owner = try node.window(deadline: deadline), owner.sameIdentity(as: window) else { return false }
+        }
+        for (child, owner) in [(item, link), (link, bubble), (bubble, transcript)] {
+            let children = try owner.children(limit: navigator.maxChildren, deadline: deadline)
+            guard children.count <= navigator.maxChildren,
+                  children.filter({ $0.sameIdentity(as: child) }).count == 1 else { return false }
+        }
+        for node in [item, link] {
+            guard try hasMessageAction(node, deadline: deadline) else { return false }
+        }
+        try previews.observe(.init(item: item, role: role, link: link, bubble: bubble, transcript: transcript),
+                             limit: navigator.maxTraversalNodes, deadline: deadline)
+        return true
+    }
+
+    private func hasMessageAction(_ item: any MessagesAXElement, deadline: WorkerDeadline) throws -> Bool {
+        try checkMessagesAXDeadline(deadline)
+        let actions = try item.actions(deadline: deadline)
+        if actions.contains(where: { MessagesReactionAXAutomation.matchesAction($0, title: editTitle) }) {
+            return true
+        }
+        guard !actions.isEmpty else { return false }
+        let titles = try MessagesChatKitLocalizedStrings.live().resolveReplyTitles(deadline: deadline)
+        return actions.contains { action in
+            titles.contains { MessagesReactionAXAutomation.matchesAction(action, title: $0) }
+        }
+    }
+
+
+    private func isTranscriptAttachment(_ observation: MessagesAXNavigator.ChildGraph.Node,
+                                        _ observedParent: MessagesAXNavigator.ChildGraph.Node,
                                         window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
                                         deadline: WorkerDeadline) throws -> Bool {
+        let item = observation.element
+        let parent = observedParent.element
+        // Bracket the child reads: a group becoming a link changes which
+        // attachment rules apply. Never reclassify a changed pair in place.
+        func parentMatches() throws -> Bool {
+            try parent.identifier(deadline: deadline) == observedParent.identifier
+                && parent.role(deadline: deadline) == observedParent.role
+        }
+        guard try parentMatches(),
+              try item.role(deadline: deadline) == observation.role,
+              try item.identifier(deadline: deadline) == observation.identifier,
+              try parentMatches() else {
+            throw MessagesAXNavigationError.targetDrift
+        }
+        // Once a preview was observed, changes to its role or parent cannot
+        // downgrade it to the more permissive ordinary attachment check.
+        let prior = try previews.recorded(item, deadline: deadline)
+        let underLink = observedParent.role == "AXLink"
+        if prior != nil || (underLink && (observation.role == "AXImage" || observation.role == "AXTextArea")) {
+            return try isLinkPreview(item, role: observation.role, identifier: observation.identifier,
+                                     window: window, transcript: transcript, recordedLink: parent,
+                                     deadline: deadline)
+        }
         // A transcript link alone cannot distinguish an attachment draft from history.
         guard let pid = try window.processIdentifier(deadline: deadline), pid > 0 else {
             throw MessagesAXNavigationError.targetDrift
@@ -247,17 +446,7 @@ struct MessagesEditEditorOwnership {
             }
         }
         for candidate in [item, parent] where transcript?.sameIdentity(as: candidate) != true {
-            try checkMessagesAXDeadline(deadline)
-            let actions = try candidate.actions(deadline: deadline)
-            if actions.contains(where: { MessagesReactionAXAutomation.matchesAction($0, title: editTitle) }) {
-                return true
-            }
-            if !actions.isEmpty {
-                let titles = try MessagesChatKitLocalizedStrings.live().resolveReplyTitles(deadline: deadline)
-                if actions.contains(where: { action in
-                    titles.contains { MessagesReactionAXAutomation.matchesAction(action, title: $0) }
-                }) { return true }
-            }
+            if try hasMessageAction(candidate, deadline: deadline) { return true }
         }
         return false
     }
@@ -265,14 +454,26 @@ struct MessagesEditEditorOwnership {
     private func composerHasAttachmentEvidence(_ composer: any MessagesAXElement,
                                                window: any MessagesAXElement,
                                                transcript: (any MessagesAXElement)?,
+                                               previewOnly: Bool = false,
                                                inspect: MessagesAXNavigator.InspectNode? = nil,
                                                deadline: WorkerDeadline) throws -> Bool {
         // Only the child hierarchy of the retained transcript qualifies as
         // transcript content. A link leaving that hierarchy may expose a draft.
+        let scan = previews.scan
+        var usedPreview = false
         let matches = try navigator.collect(from: composer, window: window,
             traversalPolicy: .childrenAndLinks, linkedTranscript: transcript,
             isMessageContent: { item, parent in
-                try isTranscriptAttachment(item, parent, window: window, transcript: transcript, deadline: deadline)
+                let allowed = try isTranscriptAttachment(item, parent, window: window,
+                                                          transcript: transcript, deadline: deadline)
+                if try previews.recorded(item.element, deadline: deadline) != nil {
+                    guard try scan.items.contains(where: { prior in
+                        try checkMessagesAXDeadline(deadline)
+                        return prior.sameIdentity(as: item.element)
+                    }) else { throw MessagesAXNavigationError.targetDrift }
+                    usedPreview = true
+                }
+                return allowed
             },
             deadline: deadline) { node, role, identifier in
             try inspect?(node, role, identifier)
@@ -287,7 +488,23 @@ struct MessagesEditEditorOwnership {
                 }
                 guard owner.sameIdentity(as: window) else { throw MessagesAXRouteDrift(.windowMismatch) }
             }
+            let unknownArea = role == "AXTextArea" && identifier != "messageBodyField"
+                && identifier?.utf8.elementsEqual("CKBalloonTextView".utf8) != true
+            let prior = try previews.recorded(node, deadline: deadline)
+            if prior != nil || unknownArea || (previewOnly && attachment(role, identifier)) {
+                guard try isLinkPreview(node, role: role, identifier: identifier, window: window,
+                                        transcript: transcript, deadline: deadline) else {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+                // The navigator also checks how this element was reached. A
+                // direct composer path must remain unsafe even for the same node.
+                return true
+            }
             return attachment(role, identifier)
+        }
+        if usedPreview {
+            try scan.recheck(transcript: transcript, window: window,
+                             limit: navigator.maxChildren, deadline: deadline)
         }
         return !matches.isEmpty
     }
@@ -324,7 +541,7 @@ struct MessagesEditEditorOwnership {
                         pendingInspection: MessagesAXNavigator.InspectNode? = nil, deadline: WorkerDeadline) throws {
         // Anchor validation observes the window after the inactivity check. Apply
         // the same policy to controls that first appear during these later reads.
-        let requireClosed = closureInspector(after: token, deadline: deadline)
+        let requireClosed = closureInspector(after: token, window: route.window, transcript: route.transcript, deadline: deadline)
         var observedComposers: [any MessagesAXElement] = []
         let inspect: MessagesAXNavigator.InspectNode? = token.map { _ in
             { node, role, identifier in
@@ -504,7 +721,7 @@ struct MessagesEditEditorOwnership {
         for node in [field, confirm, cancel] {
             try route.proveDescendant(node, of: group, deadline: deadline)
         }
-        let drafts = try collectCheckingDraftAttachments(window: route.window, expectedTranscript: route.transcript, deadline: deadline) { node, role, identifier in
+        let drafts = try collectCheckingDraftAttachments(window: route.window, expectedTranscript: route.transcript, deadline: deadline) { node, role, identifier, _ in
             guard identifier == "messageBodyField", role == "AXTextField" || role == "AXTextArea" else { return false }
             return try !node.bodyTextSnapshot(deadline: deadline).provenEmpty
         }
@@ -536,7 +753,7 @@ struct MessagesEditEditorOwnership {
                 diagnostic?.record(failure)
                 throw MessagesAXNavigationError.targetDrift
             }
-            try self.inspectPendingControl(node, role: role, identifier: identifier, token: token, deadline: deadline)
+            try self.inspectPendingControl(node, role: role, identifier: identifier, route: route, token: token, deadline: deadline)
         }
         diagnostic?.record(.completionAnchor)
         try validateAnchor(token.anchor, route: route, pendingInspection: inspectPending, deadline: deadline)
@@ -645,7 +862,7 @@ struct MessagesEditEditorOwnership {
     }
 
     private func inspectPendingControl(_ node: any MessagesAXElement, role: String, identifier: String?,
-                                       token: Token, deadline: WorkerDeadline) throws {
+                                       route: MessagesAXRoute, token: Token, deadline: WorkerDeadline) throws {
         if node.sameIdentity(as: token.field) {
             guard identifier != "messageBodyField", identifier != "CKBalloonTextView" else {
                 throw MessagesAXNavigationError.targetDrift
@@ -660,11 +877,12 @@ struct MessagesEditEditorOwnership {
            title.utf8.elementsEqual(confirmTitle.utf8) || title.utf8.elementsEqual(cancelTitle.utf8) {
             throw MessagesAXNavigationError.targetDrift
         }
-        // The anchor walk has read role and identifier. An unowned text
-        // area with neither native classification is already contradictory.
         if role == "AXTextArea" && identifier != "messageBodyField"
             && identifier?.utf8.elementsEqual("CKBalloonTextView".utf8) != true {
-            throw MessagesAXNavigationError.targetDrift
+            guard try isLinkPreview(node, role: role, identifier: identifier, window: route.window,
+                                    transcript: route.transcript, deadline: deadline) else {
+                throw MessagesAXNavigationError.targetDrift
+            }
         }
         if role == "AXTextField", identifier != "messageBodyField",
            try node.subrole(deadline: deadline) != "AXSearchField" {
@@ -729,7 +947,7 @@ struct MessagesEditEditorOwnership {
                 }
                 linkedRetained.append(node)
             }
-            try self.inspectPendingControl(node, role: role, identifier: identifier, token: token, deadline: deadline)
+            try self.inspectPendingControl(node, role: role, identifier: identifier, route: route, token: token, deadline: deadline)
         }, onReadFailure: { read in
                 if let retainedRoleFailure {
                     diagnostic?.record(retainedRoleFailure)
@@ -742,11 +960,11 @@ struct MessagesEditEditorOwnership {
                 case .window: diagnostic?.record(rescan ? .completionRescanWindow : .completionScanWindow)
                 case .children: diagnostic?.record(rescan ? .completionRescanChildren : .completionScanChildren)
                 }
-            }) { node, role, identifier in
+            }) { node, role, identifier, _ in
             try checkRole(node, role, identifier)
             if node.sameIdentity(as: token.field) || node.sameIdentity(as: token.confirm)
                 || node.sameIdentity(as: token.cancel) {
-                try self.inspectPendingControl(node, role: role, identifier: identifier, token: token, deadline: deadline)
+                try self.inspectPendingControl(node, role: role, identifier: identifier, route: route, token: token, deadline: deadline)
                 return true
             }
             let label = try node.axDescription(deadline: deadline)
@@ -760,7 +978,8 @@ struct MessagesEditEditorOwnership {
             if role == "AXTextField", try node.subrole(deadline: deadline) == "AXSearchField" {
                 return try !node.bodyTextSnapshot(deadline: deadline).provenEmpty
             }
-            return true
+            return try !isLinkPreview(node, role: role, identifier: identifier, window: route.window,
+                                      transcript: route.transcript, deadline: deadline)
         }
         for node in linkedRetained where !controls.contains(where: { $0.sameIdentity(as: node) }) {
             controls.append(node)

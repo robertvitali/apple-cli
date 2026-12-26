@@ -340,7 +340,7 @@ struct MessagesAXNavigator {
                  observeEdges: ((any MessagesAXElement, [any MessagesAXElement], [any MessagesAXElement]) -> Void)? = nil,
                  graph: ChildGraph? = nil,
                  linkedTranscript: (any MessagesAXElement)? = nil,
-                 isMessageContent: ((any MessagesAXElement, any MessagesAXElement) throws -> Bool)? = nil,
+                 isMessageContent: ((ChildGraph.Node, ChildGraph.Node) throws -> Bool)? = nil,
                  deadline: WorkerDeadline,
                  inspectChildEdge: ((any MessagesAXElement, any MessagesAXElement) throws -> Void)? = nil,
                  onReadFailure: ((TraversalRead) -> Void)? = nil,
@@ -353,7 +353,7 @@ struct MessagesAXNavigator {
             catch { onReadFailure?(phase); throw error }
         }
         var discovered: [(element: any MessagesAXElement, depth: Int, transcriptContent: Bool,
-                          parent: (any MessagesAXElement)?)] = [(root, 0, false, nil)]
+                          parent: ChildGraph.Node?)] = [(root, 0, false, nil)]
         var cursor = 0
         var matches: [any MessagesAXElement] = []
         while cursor < discovered.count {
@@ -365,7 +365,8 @@ struct MessagesAXNavigator {
             guard role.utf8.count <= 128, identifier.map({ $0.utf8.count <= 2048 }) ?? true else {
                 throw MessagesAXNavigationError.unknownAXValue
             }
-            graph?.nodes.append(.init(element: next, role: role, identifier: identifier))
+            let observed = ChildGraph.Node(element: next, role: role, identifier: identifier)
+            graph?.nodes.append(observed)
             if try read(.predicate, { try predicate(next, role, identifier) }) {
                 if let window {
                     try read(.window) {
@@ -377,8 +378,8 @@ struct MessagesAXNavigator {
                     }
                 }
                 if transcriptContent, let parent, let isMessageContent {
-                    guard let current = try next.parent(deadline: deadline), current.sameIdentity(as: parent),
-                          try isMessageContent(next, parent) else {
+                    guard let current = try next.parent(deadline: deadline), current.sameIdentity(as: parent.element),
+                          try isMessageContent(observed, parent) else {
                         throw MessagesAXNavigationError.targetDrift
                     }
                 } else {
@@ -403,7 +404,7 @@ struct MessagesAXNavigator {
             // a composer. Visit both paths when they reach the same element.
             let childIsContent = transcriptContent && identifier != "messageBodyField"
             func enqueue(_ candidate: any MessagesAXElement, asContent: Bool,
-                         parent: (any MessagesAXElement)? = nil) throws -> Int {
+                         parent: ChildGraph.Node? = nil) throws -> Int {
                 let known = try discovered.firstIndex { entry in
                     try checkMessagesAXDeadline(deadline)
                     return entry.transcriptContent == asContent && entry.element.sameIdentity(as: candidate)
@@ -423,7 +424,7 @@ struct MessagesAXNavigator {
                         throw MessagesAXNavigationError.targetDrift
                     }
                 }
-                let childIndex = try enqueue(child, asContent: childIsContent, parent: childIsContent ? next : nil)
+                let childIndex = try enqueue(child, asContent: childIsContent, parent: childIsContent ? observed : nil)
                 graph?.children[cursor - 1, default: []].append(childIndex)
                 graph?.parents[childIndex, default: []].append(cursor - 1)
             }

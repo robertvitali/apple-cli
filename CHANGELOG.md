@@ -735,6 +735,8 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `messages edit` recognizes read-only text and images in historical link
+  previews. A draft, ambiguous ownership or a writable preview still blocks editing.
 - Use `messages edit --execute` to apply an eligible edit. Preview with
   `--dry-run`. The earlier UI opt-in remains accepted for compatibility.
 - Edit previews and verification now read exact message parts and participants

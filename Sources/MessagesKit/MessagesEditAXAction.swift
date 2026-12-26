@@ -5,15 +5,15 @@ import Foundation
 /// Each native mutation is attempted once. Errors preserve uncertainty and do
 /// not trigger retry, cancellation, or cleanup of a potentially user-owned UI.
 struct MessagesEditAXAction {
-    let navigator: MessagesAXNavigator
-    let titles: MessagesEditActionTitles
+    // Keep the preview evidence acquired before navigation for the entire edit.
+    let ownership: MessagesEditEditorOwnership
     var pause: (UInt64) throws -> Void = { Thread.sleep(forTimeInterval: Double($0) / 1_000_000_000) }
 
     func perform(route: MessagesAXRoute, expectedText: String, replacement: String,
                  deadline: WorkerDeadline, validateTarget: () throws -> Void, diagnostic: MessagesEditDiagnostic? = nil) throws {
         guard MessagesEditEligibility.supportsEditorText(expectedText), !replacement.isEmpty, replacement.utf8.count <= 4096, !replacement.utf8.contains(0),
               !replacement.utf8.elementsEqual(expectedText.utf8) else { throw MessagesAXNavigationError.targetDrift }
-        let ownership = try MessagesEditEditorOwnership(navigator: navigator, titles: titles)
+        let navigator = ownership.navigator
         func checkpoint() throws {
             try Task.checkCancellation()
             try checkMessagesAXDeadline(deadline)
@@ -25,7 +25,7 @@ struct MessagesEditAXAction {
                 // is open. Still include every other Edit-capable candidate so
                 // a competing selection cannot disappear from the uniqueness check.
                 let actions = try candidate.actions(deadline: bounded).filter {
-                    MessagesReactionAXAutomation.matchesAction($0, title: titles.edit)
+                    MessagesReactionAXAutomation.matchesAction($0, title: ownership.editTitle)
                 }
                 guard actions.count <= 1 else { throw MessagesAXNavigationError.unknownAXValue }
                 return candidate.sameIdentity(as: route.selected) || actions.count == 1
@@ -42,7 +42,7 @@ struct MessagesEditAXAction {
         try validateRoute()
         try ownership.requireInactive(route: route, deadline: deadline)
         let actions = try route.selected.actions(deadline: deadline).filter {
-            MessagesReactionAXAutomation.matchesAction($0, title: titles.edit)
+            MessagesReactionAXAutomation.matchesAction($0, title: ownership.editTitle)
         }
         guard actions.count == 1, let action = actions.first,
               try route.selected.enabled(deadline: deadline) == true else { throw MessagesAXNavigationError.targetDrift }

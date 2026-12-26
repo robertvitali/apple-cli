@@ -260,7 +260,12 @@ under the unchanged route, within sixteen observations and fifteen pauses, the
 deadline and cancellation checks. UI disappearance alone is not success: the
 parent still independently verifies the persisted replacement and edit history.
 Before navigation, the draft check scans each empty composer. An empty composer
-can pass without a visible transcript. Any reachable attachment blocks the edit.
+can pass without a visible transcript. A link preview can contain a read-only
+text area or image. Before navigation, only the unique transcript in the current
+window can establish that exception. Require a read-only item and link with
+localized message actions on both, matching process and window, and reciprocal
+child and parent relationships through the bubble to that transcript. Other
+attachments reachable from the composer block navigation.
 After the route is retained, the scan may exclude attachments belonging to its
 transcript. This requires exactly one transcript in the window child tree. It
 must belong to that window and match the retained transcript. The scan checks

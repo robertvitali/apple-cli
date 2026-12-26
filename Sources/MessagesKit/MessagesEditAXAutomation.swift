@@ -51,7 +51,7 @@ struct MessagesEditAXAutomation {
             return actions.count == 1
         }, deadline: deadline)
         guard route.window.sameIdentity(as: window) else { throw MessagesAXNavigationError.targetDrift }
-        try MessagesEditAXAction(navigator: navigator, titles: titles).perform(route: route,
+        try MessagesEditAXAction(ownership: ownership).perform(route: route,
             expectedText: expectedText, replacement: replacement, deadline: deadline, validateTarget: validateTarget, diagnostic: diagnostic)
     }
 }

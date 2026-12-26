@@ -4,6 +4,343 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesEditEditorOwnershipTests {
+    @Test(arguments: ["role", "identifier", "during-image-read"])
+    func deferredPreviewRejectsChangedLink(_ fault: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let link = EditOwnershipNode(fault == "role" ? "AXLink" : "AXGroup", owner: fx.window)
+        link.actionNames = ["Name:Edit"]
+        link.settable = false
+        let image = EditOwnershipNode("AXImage", owner: fx.window)
+        image.actionNames = []
+        link.attach(image)
+        var reads = 0
+        var changed = false
+        composer.onChildren = {
+            reads += 1
+            if reads == 2 { fx.target.attach(link) }
+        }
+        if fault == "during-image-read" {
+            var imageReads = 0
+            image.onRead = { attribute in
+                guard attribute == "role" else { return }
+                imageReads += 1
+                if imageReads == 2 {
+                    changed = true
+                    link.roleName = "AXLink"
+                }
+            }
+        } else {
+            link.onChildren = {
+                changed = true
+                if fault == "role" { link.roleName = "AXGroup" }
+                else { link.id = "messageBodyField" }
+            }
+        }
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+        }
+        #expect(reads == 2 && changed && fx.opens == 0 && fx.target.writes == 0)
+        #expect(fx.field.writes == 0 && fx.confirm.writes == 0 && fx.cancel.writes == 0 && image.writes == 0)
+    }
+
+    @Test(arguments: ["new", "new-detached", "detached", "stale-ancestry"])
+    func deferredPreviewRequiresPhysicalTranscript(_ scenario: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let image = EditOwnershipNode("AXImage", owner: fx.window)
+        for node in [link, image] {
+            node.settable = false
+            node.actionNames = ["Name:Edit"]
+            node.isSelected = false
+        }
+        link.attach(image)
+        if !scenario.hasPrefix("new") { fx.target.attach(link) }
+        var reads = 0
+        composer.onChildren = {
+            reads += 1
+            guard reads == 4 else { return }
+            if scenario.hasPrefix("new") { fx.target.attach(link) }
+            if scenario != "new" { fx.panel.nodes = [] }
+            if scenario == "detached" { fx.transcript.parentNode = nil }
+        }
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.automation.perform(messageGUID: "synthetic-message", nativePartIndex: 0,
+                expectedText: "original", replacement: "replacement", deadline: .millisecondsFromNow(5000),
+                validateTarget: {})
+        }
+        #expect(reads >= 4 && fx.opens == 0 && fx.target.writes == 0 && fx.field.writes == 0)
+        #expect(fx.confirm.writes == 0 && fx.cancel.writes == 0 && composer.writes == 0 && image.writes == 0)
+    }
+
+
+    @Test(arguments: ["group", "button", "hidden-role", "unlinked", "navigation"])
+    func classifiedPreviewCannotFallBackToOrdinaryAttachment(_ change: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let image = EditOwnershipNode("AXImage", owner: fx.window)
+        for node in [link, image] {
+            node.settable = false
+            node.actionNames = ["Name:Edit"]
+        }
+        link.attach(image)
+        fx.target.attach(link)
+        func drift() {
+            link.nodes = []
+            image.settable = true
+            if change == "button" { image.roleName = "AXButton"; image.id = "Attachment" }
+            if change == "hidden-role" { image.roleName = "AXGroup" }
+            fx.target.attach(image)
+        }
+        if change == "navigation" {
+            image.isSelected = false
+            link.isSelected = false
+            fx.onOpen = { drift() }
+            #expect(throws: MessagesAXNavigationError.targetDrift) {
+                try fx.automation.perform(messageGUID: "synthetic-message", nativePartIndex: 0,
+                    expectedText: "original", replacement: "replacement", deadline: .millisecondsFromNow(5000),
+                    validateTarget: {})
+            }
+            #expect(fx.opens == 1 && image.settable == true && image.writes == 0)
+            #expect(fx.target.writes == 0 && fx.field.writes == 0 && fx.confirm.writes == 0 && fx.cancel.writes == 0)
+            return
+        }
+        let checker = try fx.checker
+        var reads = 0
+        if change == "unlinked" {
+            try checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+            composer.links = []
+            drift()
+        } else {
+            composer.onChildren = {
+                reads += 1
+                if reads == 2 { drift() }
+            }
+        }
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+        }
+        #expect(image.settable == true && fx.opens == 0 && image.writes == 0 && composer.writes == 0)
+    }
+
+
+    @Test func freshLinkMembershipCannotEraseThePanelEdge() throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        fx.window.attach(composer)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let area = EditOwnershipNode("AXTextArea", owner: fx.window)
+        for item in [link, area] {
+            item.settable = false
+            item.actionNames = ["Name:Edit"]
+            item.isSelected = false
+        }
+        fx.target.attach(link)
+        link.attach(area)
+        var injected = false
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.automation.perform(messageGUID: "synthetic-message", nativePartIndex: 0,
+                expectedText: "original", replacement: "replacement", deadline: .millisecondsFromNow(5000),
+                validateTarget: {
+                    guard !injected else { return }
+                    injected = true
+                    fx.panel.nodes.append(area)
+                    link.onChildren = {
+                        link.onChildren = nil
+                        link.nodes = []
+                        fx.panel.nodes.removeAll { $0 === area }
+                    }
+                })
+        }
+        #expect(injected && fx.opens == 0 && fx.target.writes == 0)
+        #expect(fx.field.writes == 0 && fx.confirm.writes == 0 && fx.cancel.writes == 0)
+    }
+
+    @Test func retainedFileButtonUnderLinkStillRequiresMessageAction() throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let button = EditOwnershipNode("AXButton", owner: fx.window)
+        button.id = "Attachment"
+        link.actionNames = ["Name:Edit"]
+        link.attach(button)
+        fx.target.attach(link)
+        try fx.checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+        var reads = 0
+        composer.onChildren = {
+            reads += 1
+            guard reads == 2 else { return }
+            button.roleName = "AXImage"
+            button.onRead = { attr in
+                if attr == "identifier" { button.roleName = "AXButton" }
+            }
+        }
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+        }
+        #expect(reads >= 2)
+        composer.onChildren = nil
+        button.onRead = nil
+        link.actionNames = []
+        button.actionNames = []
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.checker.requireInactive(route: fx.route, deadline: .millisecondsFromNow(5000))
+        }
+        #expect(fx.opens == 0 && composer.writes == 0 && link.writes == 0 && button.writes == 0)
+    }
+
+
+    @Test(arguments: ["valid", "writable", "unknown", "foreign-window", "foreign-process",
+                      "missing-action", "wrong-link", "missing-parent", "composer-link", "composer-child",
+                      "image-draft", "draft-text", "duplicate-transcript", "replaced-after-confirm",
+                      "extra-parent", "extra-link-parent", "extra-transcript-parent", "lost-transcript-parent",
+                      "temporary-edge", "writable-at-open", "writable-after-replace", "lost-action",
+                      "missing-image-state", "writable-unlinked", "named-unlinked", "two-links", "writable-after-confirm"])
+    func historicalLinkPreviewMustBeReadOnlyAndOwned(_ scenario: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let bubble = EditOwnershipNode("AXGroup", owner: fx.window)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let area = EditOwnershipNode("AXTextArea", text: "Preview", owner: fx.window)
+        let image = EditOwnershipNode("AXImage", owner: fx.window)
+        fx.transcript.attach(bubble)
+        bubble.attach(link)
+        link.attach(area)
+        link.attach(image)
+        for node in [bubble, link, area, image] {
+            node.isSelected = false
+            node.settable = false
+            node.links = [composer]
+        }
+        for node in [link, area, image] { node.actionNames = ["Name:Edit"] }
+        switch scenario {
+        case "writable": area.settable = true
+        case "unknown": area.settable = nil
+        case "foreign-window": link.owner = fx.root
+        case "foreign-process": bubble.pid += 1
+        case "missing-action": link.actionNames = []
+        case "wrong-link": link.roleName = "AXGroup"
+        case "missing-parent": area.parentNode = nil
+        case "composer-link": composer.links.append(area)
+        case "composer-child": composer.nodes.append(link)
+        case "image-draft": composer.attach(EditOwnershipNode("AXImage", owner: fx.window))
+        case "draft-text": composer.text = "existing draft"
+        case "extra-parent": fx.panel.nodes.append(area)
+        case "extra-link-parent": fx.panel.nodes.append(link)
+        case "extra-transcript-parent": fx.window.nodes.append(fx.transcript)
+        case "lost-transcript-parent": fx.transcript.parentNode = nil
+        case "temporary-edge":
+            composer.nodes.append(area)
+            area.onRead = { if $0 == "role" { composer.nodes = [] } }
+        case "writable-at-open": fx.target.onPerform = { _ in fx.showEditor(); image.settable = true }
+        case "writable-after-replace":
+            fx.field.onSetValue = { fx.confirm.isEnabled = true; image.settable = true }
+        case "lost-action": fx.target.onPerform = { _ in fx.showEditor(); image.actionNames = [] }
+        case "missing-image-state": fx.target.onPerform = { _ in fx.showEditor(); image.settable = nil }
+        case "writable-unlinked", "named-unlinked":
+            composer.links = []
+            fx.target.onPerform = { _ in
+                fx.showEditor()
+                area.settable = true
+                if scenario == "named-unlinked" { area.id = "unclassified" }
+            }
+        case "two-links":
+            let second = EditOwnershipNode("AXLink", owner: fx.window)
+            second.isSelected = false
+            second.settable = false
+            second.actionNames = ["Name:Edit"]
+            bubble.attach(second)
+            area.onRead = { attr in
+                guard attr == "role" else { return }
+                area.onRead = nil
+                link.nodes.removeAll { $0 === area }
+                second.attach(area)
+                second.onChildren = {
+                    second.onChildren = nil
+                    second.nodes = []
+                    link.attach(area)
+                }
+            }
+        case "writable-after-confirm":
+            fx.confirm.onPerform = { _ in fx.hideEditor(); image.settable = true }
+        case "duplicate-transcript":
+            let other = EditOwnershipNode("AXCollection", owner: fx.window)
+            other.id = "TranscriptCollectionView"
+            fx.window.attach(other)
+        case "replaced-after-confirm":
+            fx.confirm.onPerform = { _ in fx.hideEditor(); area.settable = true }
+        default: break
+        }
+        func run() throws {
+            try fx.automation.perform(messageGUID: "synthetic-message", nativePartIndex: 0,
+                expectedText: "original", replacement: "replacement", deadline: .millisecondsFromNow(5000),
+                validateTarget: {})
+        }
+        if scenario == "valid" { try run() }
+        else { #expect(throws: (any Error).self) { try run() } }
+        let confirmed = ["valid", "replaced-after-confirm", "writable-after-confirm"].contains(scenario)
+        let replaced = confirmed || scenario == "writable-after-replace"
+        let opened = replaced || ["writable-at-open", "lost-action", "missing-image-state", "writable-unlinked", "named-unlinked"].contains(scenario)
+        #expect(fx.opens == (opened ? 1 : 0) && fx.target.writes == fx.opens)
+        #expect(fx.field.writes == (replaced ? 1 : 0) && fx.confirm.writes == (confirmed ? 1 : 0))
+        #expect(fx.cancel.writes == 0)
+        #expect(composer.writes == 0 && area.writes == 0 && image.writes == 0 && link.writes == 0)
+    }
+
+
+    @Test(arguments: [false, true])
+    func duplicateTranscriptRetainsScanDiagnostic(_ rescan: Bool) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let diagnostic = MessagesEditDiagnostic()
+        let other = EditOwnershipNode("AXCollection", owner: fx.window)
+        other.id = "TranscriptCollectionView"
+        fx.confirm.onPerform = { _ in
+            if rescan {
+                fx.field.onChildren = {
+                    guard diagnostic.stage == .completionScan else { return }
+                    fx.hideEditor()
+                    fx.field.parentNode = nil
+                }
+            } else { fx.hideEditor() }
+            fx.window.onRead = { attribute in
+                guard attribute == "children", diagnostic.stage == (rescan ? .completionRescan : .completionScan) else { return }
+                fx.window.onRead = nil
+                fx.window.attach(other)
+            }
+        }
+        #expect(throws: MessagesAXNavigationError.targetDrift) {
+            try fx.action.perform(route: fx.route, expectedText: "original", replacement: "replacement",
+                deadline: .millisecondsFromNow(5000), validateTarget: {}, diagnostic: diagnostic)
+        }
+        #expect(diagnostic.stage == (rescan ? .completionRescanPredicate : .completionScanPredicate))
+        #expect(fx.confirm.writes == 1 && fx.cancel.writes == 0)
+    }
+
     @Test func draftImageDisappearingDuringWindowScanStopsNavigation() throws {
         let fx = EditOwnershipFixture()
         fx.prepareAction()
@@ -2107,7 +2444,8 @@ private final class EditOwnershipFixture: MessagesAXProcessDriving {
         let titles = try MessagesEditActionTitles.resolve(deadline: .millisecondsFromNow(5000)) {
             ["edit.button": "Edit", "editing.confirm.button": "Send edit", "editing.reject.button": "Cancel edit"][$0]
         }
-        return MessagesEditAXAction(navigator: MessagesAXNavigator(driver: self), titles: titles, pause: { _ in })
+        let ownership = try MessagesEditEditorOwnership(navigator: MessagesAXNavigator(driver: self), titles: titles)
+        return MessagesEditAXAction(ownership: ownership, pause: { _ in })
     } }
     var automation: MessagesEditAXAutomation {
         MessagesEditAXAutomation(driver: self, resolveTitles: { deadline in
@@ -2120,7 +2458,12 @@ private final class EditOwnershipFixture: MessagesAXProcessDriving {
         try checker.capture(route: route, anchor: checker.retainAnchor(route: route, deadline: .millisecondsFromNow(5000)), expectedText: "original", deadline: .millisecondsFromNow(5000))
     }
     func checkAccessibilityTrusted(prompt: Bool) -> Bool { true }
-    func openMessages(url: URL, deadline: WorkerDeadline) throws -> MessagesAXProcess { opens += 1; return process }
+    var onOpen: (() -> Void)?
+    func openMessages(url: URL, deadline: WorkerDeadline) throws -> MessagesAXProcess {
+        opens += 1
+        onOpen?()
+        return process
+    }
     func canonicalMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess { process }
     func messagesProcessIsFrontmost(_ process: MessagesAXProcess, deadline: WorkerDeadline) throws -> Bool { true }
     func focusedElement(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? { field }
@@ -2164,7 +2507,8 @@ private final class EditOwnershipNode: MessagesAXElement {
     func directWindows(limit: Int, deadline: WorkerDeadline) throws -> [any MessagesAXElement] { nodes }
     func parent(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? { parentNode }
     func processIdentifier(deadline: WorkerDeadline) throws -> Int32? { pid }
-    func valueSettable(deadline: WorkerDeadline) throws -> Bool? { true }
+    var settable: Bool? = true
+    func valueSettable(deadline: WorkerDeadline) throws -> Bool? { settable }
     func actions(deadline: WorkerDeadline) throws -> [String] { actionNames }
     func children(limit: Int, deadline: WorkerDeadline) throws -> [any MessagesAXElement] {
         try onRead?("children")
