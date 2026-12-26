@@ -4,6 +4,30 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesEditWorkerTests {
+    @Test func everyDiagnosticStageSurvivesWorkerAllowlist() {
+        #expect(!MessagesEditDiagnostic.Stage.allCases.isEmpty)
+        for stage in MessagesEditDiagnostic.Stage.allCases {
+            let diagnostic = MessagesEditDiagnostic()
+            diagnostic.record(stage)
+            let detail = diagnostic.detail(MessagesAXNavigationError.targetDrift)
+            #expect(WorkerOperationResult.failed(detail).detail == detail)
+        }
+    }
+
+    @Test func everyDiagnosticCategorySurvivesWorkerAllowlist() {
+        let errors: [any Error] = MessagesAXNavigationError.allCases.map { $0 as any Error }
+            + [MessagesAXRouteDrift(), CancellationError(), NSError(domain: "synthetic", code: 1)]
+        #expect(!MessagesAXNavigationError.allCases.isEmpty)
+        for stage in MessagesEditDiagnostic.Stage.allCases {
+            for error in errors {
+                let diagnostic = MessagesEditDiagnostic()
+                diagnostic.record(stage)
+                let detail = diagnostic.detail(error)
+                #expect(WorkerOperationResult.failed(detail).detail == detail)
+            }
+        }
+    }
+
     @Test func diagnosticsPreserveFailureAndNeverRetryNativeAction() throws {
         let before = try snapshot(edited: false)
         let request = try MessagesEditRequest(snapshot: before, replacement: "replacement", sandboxPrefix: nil)
@@ -38,6 +62,36 @@ import Testing
         #expect(result.detail == "edit-unverified:persistence:deadline-expired")
         #expect(actions == 1)
         #expect(reads == 2)
+    }
+
+    @Test func completionTraceDoesNotReplacePersistenceOrRepeatActions() throws {
+        let before = try snapshot(edited: false), after = try snapshot(edited: true)
+        for mode in ["persisted", "unchanged", "throwing"] {
+            let request = try MessagesEditRequest(snapshot: before, replacement: "replacement", sandboxPrefix: nil)
+            let diagnostic = MessagesEditDiagnostic()
+            var actions = 0
+            let sequence = MessagesEditWorkerSequence(payload: request, read: { _ in
+                actions > 0 && mode == "persisted" ? after : before
+            }, perform: { _, _, _ in
+                actions += 1
+                diagnostic.recordScan(rescan: false, retainedMask: 7, foreignPresent: false)
+                diagnostic.recordScan(rescan: true, retainedMask: 0, foreignPresent: false)
+                diagnostic.recordCompletion(.rescannedAbsence)
+                if mode == "throwing" { throw MessagesAXNavigationError.axFailure }
+            }, diagnostic: diagnostic, now: { now }, pause: { _ in })
+            let result = sequence.run(deadline: .millisecondsFromNow(5000))
+            #expect(actions == 1)
+            #expect(result.editCompletionEvidence?.wire == "1|r|0|i70r00")
+            #expect(result.category == (mode == "persisted" ? .ack : .failed))
+            if mode == "persisted" { #expect(result.detail == "edit-persisted-verified") }
+        }
+    }
+
+    @Test func truncatedTraceNeverClaimsCompletion() {
+        let diagnostic = MessagesEditDiagnostic()
+        for _ in 0..<33 { diagnostic.recordScan(rescan: false, retainedMask: 7, foreignPresent: false) }
+        diagnostic.recordCompletion(.initialAbsence)
+        #expect(diagnostic.completionEvidence?.wire == "1|n|1|" + String(repeating: "i70", count: 32))
     }
 
     private func snapshot(edited: Bool, originals: Any? = nil, originalText: String = "original") throws -> MessagesEditTargetResolver.Snapshot {

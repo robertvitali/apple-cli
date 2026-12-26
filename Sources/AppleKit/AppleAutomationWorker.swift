@@ -148,12 +148,14 @@ package enum WorkerResponseCategory: String, Codable, Equatable, Sendable { case
 package struct WorkerOperationResult: Equatable, Sendable {
     package let category: WorkerResponseCategory
     package let detail: String?
+    package let editCompletionEvidence: WorkerEditCompletionEvidence?
     package let conversationResultDigest: AppleAutomationJournal.TargetDigest?
 
-    package init(_ category: WorkerResponseCategory, detail: String? = nil,
+    package init(_ category: WorkerResponseCategory, detail: String? = nil, editCompletionEvidence: WorkerEditCompletionEvidence? = nil,
                  conversationResultDigest: AppleAutomationJournal.TargetDigest? = nil) {
         self.category = category
         self.detail = Self.safeDetail(detail, category: category)
+        self.editCompletionEvidence = editCompletionEvidence
         self.conversationResultDigest = category == .ack && detail == "conversation-create-persisted-verified"
             ? conversationResultDigest : nil
     }
@@ -364,7 +366,16 @@ package struct WorkerOperationResult: Equatable, Sendable {
         let stages: Set<Substring> = ["native-action", "trust", "titles", "process", "inactive",
             "navigation", "route", "anchor", "open-editor", "capture-editor", "replacement",
             "confirmation", "completion", "completion-anchor", "completion-scan",
-            "completion-ownership", "completion-wait", "completion-inactive", "persistence"]
+            "completion-scan-role", "completion-scan-identifier", "completion-scan-predicate",
+            "completion-scan-window", "completion-scan-children",
+            "completion-rescan", "completion-rescan-role", "completion-rescan-identifier",
+            "completion-rescan-predicate", "completion-rescan-window", "completion-rescan-children",
+            "completion-ownership", "completion-wait", "completion-inactive", "persistence",
+            "completion-control-process", "completion-control-enabled", "completion-control-parent",
+            "completion-field-identity", "completion-button-identity",
+            "completion-field-role-unknown", "completion-field-role-changed",
+            "completion-confirm-role-unknown", "completion-confirm-role-changed",
+            "completion-cancel-role-unknown", "completion-cancel-role-changed"]
         let categories: Set<Substring> = ["deadline-expired", "target-drift", "ambiguous-selected-message",
             "unknown-ax-value", "traversal-limit", "ax-failure", "route-drift", "cancelled", "other"]
         return stages.contains(fields[1]) && categories.contains(fields[2])
@@ -445,6 +456,7 @@ package struct WorkerResponse: Codable, Equatable, Sendable {
     package let nonce: UUID
     package let category: WorkerResponseCategory
     package let detail: String?
+    package let editCompletionEvidence: WorkerEditCompletionEvidence?
     package let conversationResultDigest: AppleAutomationJournal.TargetDigest?
 
     enum CodingKeys: String, CodingKey {
@@ -453,10 +465,12 @@ package struct WorkerResponse: Codable, Equatable, Sendable {
         case nonce
         case category
         case detail
+        case editCompletionEvidence
+        case editFieldObservation
         case conversationResultDigest
     }
 
-    package init(schemaVersion: Int, operationID: UUID, nonce: UUID, category: WorkerResponseCategory, detail: String? = nil,
+    package init(schemaVersion: Int, operationID: UUID, nonce: UUID, category: WorkerResponseCategory, detail: String? = nil, editCompletionEvidence: WorkerEditCompletionEvidence? = nil,
                  conversationResultDigest: AppleAutomationJournal.TargetDigest? = nil) {
         self.schemaVersion = schemaVersion
         self.operationID = operationID
@@ -464,16 +478,19 @@ package struct WorkerResponse: Codable, Equatable, Sendable {
         self.category = category
         let result = WorkerOperationResult(category, detail: detail, conversationResultDigest: conversationResultDigest)
         self.detail = result.detail
+        self.editCompletionEvidence = editCompletionEvidence?.matching(category: category, detail: result.detail)
         self.conversationResultDigest = result.conversationResultDigest
     }
 
     package init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let field = try? container.decode(WorkerEditCompletionEvidence.FieldObservation.self, forKey: .editFieldObservation)
         try self.init(schemaVersion: container.decode(Int.self, forKey: .schemaVersion),
                       operationID: container.workerUUID(forKey: .operationID),
                       nonce: container.workerUUID(forKey: .nonce),
                       category: container.decode(WorkerResponseCategory.self, forKey: .category),
                       detail: container.decodeIfPresent(String.self, forKey: .detail),
+                      editCompletionEvidence: (try? container.decode(String.self, forKey: .editCompletionEvidence)).flatMap { WorkerEditCompletionEvidence($0, fieldObservation: field) },
                       conversationResultDigest: (try? container.decode(String.self, forKey: .conversationResultDigest))
                           .flatMap { try? AppleAutomationJournal.parseDigest($0) })
     }
@@ -485,10 +502,18 @@ package struct WorkerResponse: Codable, Equatable, Sendable {
         try container.encode(nonce, forKey: .nonce)
         try container.encode(category, forKey: .category)
         try container.encodeIfPresent(detail, forKey: .detail)
+        try container.encodeIfPresent(editCompletionEvidence?.wire, forKey: .editCompletionEvidence)
+        try container.encodeIfPresent(editCompletionEvidence?.fieldObservation, forKey: .editFieldObservation)
         try container.encodeIfPresent(conversationResultDigest?.value, forKey: .conversationResultDigest)
     }
 
-    package var failureReason: String { detail ?? category.rawValue }
+    package var failureReason: String {
+        let reason = detail ?? category.rawValue
+        guard let evidence = editCompletionEvidence else { return reason }
+        let trace = reason + "; edit-completion=" + evidence.wire
+        guard let field = evidence.fieldObservation else { return trace }
+        return trace + "; edit-field=" + field.rawValue
+    }
 }
 
 package enum WorkerProtocolError: Error, Equatable, CustomStringConvertible {
@@ -686,6 +711,7 @@ package enum InternalWorkerMain {
             let result = try operation.run(request, deadline: request.deadline)
             guard validateParent(request.parent), validateWorkerExecutable(request.workerExecutable, sameExecutableAs: request.parent) else { throw WorkerProtocolError.parentIdentityMismatch }
             let response = WorkerResponse(schemaVersion: 1, operationID: request.operationID, nonce: request.nonce, category: result.category, detail: result.detail,
+                                          editCompletionEvidence: result.editCompletionEvidence,
                                           conversationResultDigest: result.conversationResultDigest)
             let responseData = try JSONEncoder().encode(response)
             try WorkerFrameIO.writeFrame(responseData, to: responseFD, cap: WorkerFrameIO.responseCap,

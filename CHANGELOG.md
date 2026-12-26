@@ -66,9 +66,11 @@ JSON output are stable per the versioning policy — breaking changes bump
 - Experimental [exact-part editing](https://github.com/robertvitali/apple-cli/blob/main/docs/manual/messages/edit.md)
   previews replacement text and checks own-message eligibility, protects existing
   drafts, and verifies persisted content and edit history in both worker and
-  parent. Execution requires explicit UI opt-in. Native reliability remains
+  parent. Execution requires explicit opt-in. Native reliability remains
   unqualified; uncertain outcomes require inspection and recovery. Existing
-  output fields and `schema_version` remain unchanged.
+  output fields and `schema_version` remain unchanged. Completion diagnostics can
+  include a bounded, value-free trace of retained editor controls; this does not
+  replace persisted verification or resolve an uncertain result.
 
 - `messages attachment retrieve --expected-attachment-guid` checks that the selected part still refers to the attachment from an earlier read. A mismatch stops before the UI worker starts.
 
@@ -733,6 +735,11 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- Use `messages edit --execute` to apply an eligible edit. Preview with
+  `--dry-run`. The earlier UI opt-in remains accepted for compatibility.
+- Edit previews and verification now read exact message parts and participants
+  in UTF-16 Messages databases. Edits refuse ambiguous GUID ownership and
+  require stored columns for identity and eligibility.
 - Messages automation accepts a CLI launched or adopted by the system process
   (PID 1). Its worker still stops when the CLI exits.
 - Messages automation now shares one lock and pending journal under the macOS

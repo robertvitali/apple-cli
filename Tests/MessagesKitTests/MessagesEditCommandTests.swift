@@ -7,8 +7,9 @@ import Testing
 
 @Suite struct MessagesEditCommandTests {
     private var now: Date { Date(timeIntervalSince1970: 800_000_002 + MessageTime.appleUnixOffset) }
-    private func fixture(original: String = "apple-cli-test original") throws -> ChatFixture {
-        let fx = try ChatFixture()
+    private func fixture(original: String = "apple-cli-test original",
+                         encoding: ChatFixture.UTF16Encoding? = nil) throws -> ChatFixture {
+        let fx = try ChatFixture(utf16Encoding: encoding)
         let body = NSMutableAttributedString(string: original)
         body.addAttribute(NSAttributedString.Key("__kIMMessagePartAttributeName"), value: NSNumber(value: 0),
                           range: NSRange(location: 0, length: body.length))
@@ -114,6 +115,53 @@ import Testing
         return (try #require(JSONSerialization.jsonObject(with: stdout.data) as? [String: Any]), code)
     }
 
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func editFailuresPreserveExitAndEnvelopeBeforeWorkerHandoff(encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try fixture(encoding: encoding)
+        let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { _ in
+            Issue.record("unverified edit reached the worker")
+            throw WorkerProtocolError.malformedFrame
+        })
+        let selectors = [["--chat-rowid", "3", "--message-rowid", "60"],
+                         ["--chat-guid", "iMessage;-;+12125550100", "--message-guid", "synthetic-edit"]]
+
+        func verify(_ expectedCode: Int32, _ type: String, _ message: String,
+                    cancelled: Bool = false) throws {
+            for selector in selectors {
+                for mode in ["--dry-run", "--execute"] {
+                    let parsed = try MessagesCommand.parseAsRoot(["edit"] + selector + ["--part-index", "0",
+                        "--replacement-text", "apple-cli-test replacement", "--experimental-ui-handoff", mode])
+                    let edit = try #require(parsed as? MessagesEdit)
+                    let stdout = MemoryOutputSink()
+                    var exitCode: Int32?
+                    do {
+                        try Output.withStreams(CLIStreams(stdout: stdout, stderr: MemoryOutputSink())) {
+                            try edit.run(dependencies: deps, databasePath: fx.path, now: { now },
+                                         isCancelled: { cancelled })
+                        }
+                    } catch let exit as ExitCode { exitCode = exit.rawValue }
+                    #expect(exitCode == expectedCode)
+                    let result = try #require(JSONSerialization.jsonObject(with: stdout.data) as? [String: Any])
+                    let error = try #require(result["error"] as? [String: Any])
+                    #expect(result["ok"] as? Bool == false)
+                    #expect(error["type"] as? String == type)
+                    #expect(error["message"] as? String == message)
+                }
+            }
+        }
+
+        let limitMessage = "edit target could not be read and verified within its limits"
+        try verify(AppleExit.upstream, AppleErrorType.upstream, limitMessage, cancelled: true)
+        try fx.exec("INSERT INTO message(ROWID,guid) VALUES(61,CAST('synthetic-edit' AS BLOB))")
+        try verify(AppleExit.usage, AppleErrorType.validation, "edit target must identify a valid own sent native text part")
+        try fx.exec("DELETE FROM message WHERE ROWID=61")
+        let malformed = encoding == .littleEndian ? "00D8" : "D800"
+        try fx.exec("UPDATE handle SET id=CAST(X'\(malformed)' AS TEXT) WHERE ROWID=1")
+        try verify(AppleExit.upstream, AppleErrorType.upstream, limitMessage)
+        try fx.exec("DELETE FROM message WHERE ROWID=60")
+        try verify(AppleExit.notFound, AppleErrorType.notFound, "edit target was not found")
+    }
+
     @Test func dryRunPreviewsWithoutWorkerAndExecutionRequiresOptIn() throws {
         let fx = try fixture()
         let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { _ in
@@ -140,7 +188,7 @@ import Testing
             #expect(try action.preflight(resolved, context) == .requiresMutation)
             for detail in [nil, "edit-persisted-verified"] as [String?] {
                 let id = UUID()
-                let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack, detail: detail)
+                let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id, category: .ack, detail: detail, editCompletionEvidence: WorkerEditCompletionEvidence("1|r|0|i70r00"))
                 #expect(try action.verify(resolved, response, context) == nil)
             }
             return .verificationFailed
@@ -148,6 +196,23 @@ import Testing
         let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
         #expect(result.1 != nil)
         #expect(result.0["ok"] as? Bool == false)
+    }
+
+    @Test(arguments: [false, true])
+    func unverifiedEditReportsBoundedWorkerEvidenceAndRecovery(_ classified: Bool) throws {
+        let fx = try fixture()
+        let evidence = try #require(WorkerEditCompletionEvidence("1|n|0|",
+            fieldObservation: classified ? .balloonTextArea : nil))
+        let response = WorkerResponse(schemaVersion: 1, operationID: UUID(), nonce: UUID(), category: .failed,
+            detail: "edit-unverified:completion-field-role-changed:target-drift", editCompletionEvidence: evidence)
+        let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { _ in .childRefusedOrFailed(response.failureReason) })
+        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        #expect(result.1 != nil && result.0["ok"] as? Bool == false)
+        let error = try #require(result.0["error"] as? [String: Any])
+        let message = try #require(error["message"] as? String)
+        let field = classified ? "; edit-field=balloon-text-area" : ""
+        #expect(message.hasSuffix("Detail: edit-unverified:completion-field-role-changed:target-drift; edit-completion=1|n|0|" + field))
+        #expect(message.contains("may have occurred") && message.contains("automation status") && message.contains("recover before retrying"))
     }
 
     @Test func uncertainChildAndProtocolFailuresExplainRecovery() throws {
@@ -170,8 +235,9 @@ import Testing
         }
     }
 
-    @Test func verifiedPersistedTransitionProducesExecutedResult() throws {
-        let fx = try fixture(), path = fx.path
+    @Test(arguments: [false, true], [nil, .littleEndian, .bigEndian] as [ChatFixture.UTF16Encoding?])
+    func verifiedPersistedTransitionProducesExecutedResult(_ includeTrace: Bool, encoding: ChatFixture.UTF16Encoding?) throws {
+        let fx = try fixture(encoding: encoding), path = fx.path
         let deps = MessagesCommandDependencies.fixture(launchObservedWorker: { action in
             let resolved = try action.resolve()
             let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
@@ -179,7 +245,8 @@ import Testing
             try persistSyntheticEdit(path: path)
             let id = UUID()
             let response = WorkerResponse(schemaVersion: 1, operationID: id, nonce: id,
-                category: .ack, detail: "edit-persisted-verified")
+                category: .ack, detail: "edit-persisted-verified",
+                editCompletionEvidence: includeTrace ? WorkerEditCompletionEvidence("1|r|0|i70r00") : nil)
             let cancelled = WorkerObservedContext(deadline: action.deadline, isCancelled: { true })
             #expect(try action.verify(resolved, response, cancelled) == nil)
             let expired = WorkerObservedContext(deadline: .millisecondsFromNow(0), isCancelled: { false })
@@ -187,13 +254,15 @@ import Testing
             let verification = try #require(try action.verify(resolved, response, context))
             return .observedState(operationID: id, verification: verification)
         })
-        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        let result = try run(fx, flags: [includeTrace ? "--execute" : "--experimental-ui-handoff"], dependencies: deps)
         #expect(result.1 == nil)
         #expect(result.0["ok"] as? Bool == true)
         let data = try #require(result.0["data"] as? [String: Any])
         #expect(data["executed"] as? Bool == true)
         #expect(data["dry_run"] as? Bool == false)
         #expect(data["operation_id"] as? String != nil)
+        let verification = try #require(data["verification"] as? String)
+        #expect(verification.contains("Completion trace: 1|r|0|i70r00") == includeTrace)
     }
 
 }

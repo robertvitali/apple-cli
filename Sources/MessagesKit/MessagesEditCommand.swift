@@ -12,7 +12,7 @@ struct MessagesEdit: ParsableCommand {
     @Option(name: .long) var messageGuid: String?
     @Option(name: .long, help: "Exact native text part index from messages get.") var partIndex: Int?
     @Option(name: .customLong("replacement-text"), help: "Replacement text for the selected native part.") var text: String
-    @Flag(name: .customLong("experimental-ui-handoff"), help: "Allow bounded Messages UI editing.")
+    @Flag(name: .customLong("experimental-ui-handoff"), help: .hidden)
     var experimentalUIHandoff = false
 
     struct Resolved {
@@ -95,8 +95,8 @@ struct MessagesEdit: ParsableCommand {
                 }
                 return
             }
-            guard experimentalUIHandoff else {
-                throw AppleError.validation("pass --experimental-ui-handoff to execute an edit")
+            guard global.execute || experimentalUIHandoff else {
+                throw AppleError.validation("pass --execute to perform the edit or --dry-run to preview it")
             }
             let stateRoot = try dependencies.messagesAutomationStateRoot()
             let outcome = try dependencies.launchObservedWorker(WorkerObservedAction(
@@ -123,7 +123,9 @@ struct MessagesEdit: ParsableCommand {
                         deadline: context.deadline, isCancelled: { context.isCancelled }),
                           !context.isCancelled, !context.deadline.expired,
                           MessagesEditVerification.matches(before: preview.snapshot, after: after, replacement: text) else { return nil }
-                    return "Observed exact replacement content and appended native edit history for the bound message part."
+                    let verified = "Observed exact replacement content and appended native edit history for the bound message part."
+                    guard let evidence = response.editCompletionEvidence else { return verified }
+                    return verified + " Completion trace: " + evidence.wire
                 }))
             switch outcome {
             case .observedState(let operationID, let verification):

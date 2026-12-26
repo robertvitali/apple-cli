@@ -38,6 +38,21 @@ enum MessagesNativeTargetLookup {
 
     enum GUIDTable: String { case chat, message, attachment }
 
+    // The edit reader binds a TEXT GUID and its UTF-8 bytes. SQLite casts
+    // TEXT to BLOB in the database encoding, which may instead be UTF-16.
+    static func guidBytesPredicate(for guid: String, useIndex: Bool) -> String {
+        let keys = "guid IN (?1, CAST(?1 AS BLOB), ?2)"
+        let bytes = "(CAST(guid AS BLOB) = CAST(?1 AS BLOB) OR guid = ?2)"
+        // Numeric affinities can convert a bound TEXT key before seeking the
+        // index. A legacy row can still physically contain the original TEXT.
+        guard useIndex else { return bytes }
+        guard let number = Double(guid), !number.isNaN else { return "\(keys) AND \(bytes)" }
+        // INTEGER and REAL keys sort before the empty string in a native
+        // BINARY index. Reading that prefix avoids coercing numeric bounds
+        // to TEXT. Dense or unindexed stores remain subject to the deadline.
+        return "(\(keys) OR guid < '') AND \(bytes)"
+    }
+
     // A text lookup can miss a second owner stored as a BLOB. Numeric storage
     // can share bytes only with a numeric spelling, e.g. "123" or "1.5".
     static func guidOwnerQuery(for guid: String, in table: GUIDTable, parameter: Int = 1) -> String {
@@ -104,12 +119,22 @@ enum MessagesNativeTargetLookup {
     // A positive ID can be hidden in a REAL that truncates to it, or a TEXT/BLOB key.
     // Unary + keeps the numeric bound free of affinity even on untyped join columns.
     // Both range endpoints can then constrain the index before CAST filters candidates.
-    static func membershipPredicate(column: String, id: Int64) -> String {
+    private static func membershipRange(column: String, id: Int64) -> String {
         let ceiling = id == .max ? "''" : "(CAST(?1 AS INTEGER) + 1)"
-        return """
-            (\(column) BETWEEN +CAST(?1 AS INTEGER) AND \(ceiling) OR \(column) >= '')
-            AND (\(column) = CAST(?1 AS INTEGER) OR CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER))
-            """
+        return "(\(column) BETWEEN +CAST(?1 AS INTEGER) AND \(ceiling) OR \(column) >= '')"
+    }
+
+    static func membershipPredicate(column: String, id: Int64) -> String {
+        let range = membershipRange(column: column, id: id)
+        return "\(range) AND (\(column) = CAST(?1 AS INTEGER) OR CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER))"
+    }
+
+    // Edit membership uses SQLite's integer cast for both sides of the
+    // comparison. Numeric equality can round fractional TEXT to an adjacent ID.
+    static func castMembershipPredicate(column: String, id: Int64, useRange: Bool) -> String {
+        let exact = "CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER)"
+        guard useRange else { return exact }
+        return "\(membershipRange(column: column, id: id)) AND \(exact)"
     }
 
     static func one(_ scope: SQLiteReadTransaction, _ sql: String, _ binds: [String],

@@ -236,6 +236,43 @@ struct SQLiteReadTransactionTests {
                                     "i": .integer(7), "r": .real(1.5)])
     }
 
+    @Test func forEachRowRetainsBlobTypeAndChecksBindingLimits() throws {
+        let (url, writer) = try database()
+        defer { sqlite3_close(writer) }
+        let query = "SELECT ?1 AS value, ?2 AS bytes"
+        let text = "sam\0ple"
+        for bytes in [Data(), Data([0, 255, 0])] {
+            let expected: [String: SQLiteReader.Row.Value] = ["value": .text(text), "bytes": .blob(bytes)]
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous, isCancelled: { false }) { scope in
+                var rows: [SQLiteReader.Row] = []
+                try scope.forEachRow(query, [text], trailingBlob: bytes) { rows.append($0) }
+                #expect(rows.count == 1)
+                #expect(rows.first?.values == expected)
+            }
+        }
+        #expect(throws: Failure.invalidBindings) {
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous) { scope in
+                try scope.forEachRow(query, [], trailingBlob: Data()) { _ in }
+            }
+        }
+        for (textCount, blobCount) in [(65_535, 1), (65_535, 2)] {
+            let run = {
+                try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous) { scope in
+                    try scope.forEachRow("SELECT 1 WHERE ?1 IS NOT NULL AND ?2 IS NOT NULL",
+                        [String(repeating: "s", count: textCount)], trailingBlob: Data(count: blobCount)) { _ in }
+                }
+            }
+            if textCount + blobCount == 65_536 { try run() }
+            else { #expect(throws: Failure.invalidBindings) { try run() } }
+        }
+        let limits = SQLiteReadTransaction.Limits(timeout: 5, rows: 100, bytes: 8192, valueBytes: 256)
+        #expect(throws: SQLiteReadTransaction.Failure.invalidBindings) {
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: limits, isCancelled: { false }) { scope in
+                try scope.forEachRow("SELECT ?1", [], trailingBlob: Data(count: 257)) { _ in }
+            }
+        }
+    }
+
     @Test func binaryBindingsRetainStorageTypeAndConsumeTheBindingBudget() throws {
         let (url, writer) = try database()
         defer { sqlite3_close(writer) }

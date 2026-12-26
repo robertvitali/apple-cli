@@ -10,14 +10,12 @@ apple messages edit [flags]
 
 ## Description
 
-Edits one exact native text part of an eligible own sent iMessage. Select exactly one chat ROWID or GUID, exactly one message ROWID or GUID, and the native part index from messages get. Pass the new text with --replacement-text; --text remains the global output-format flag. Execution requires --experimental-ui-handoff.
+Edits one exact native text part of an eligible own sent iMessage. Select exactly one chat ROWID or GUID, exactly one message ROWID or GUID, and the native part index from messages get. Pass the new text with --replacement-text. Use --dry-run to preview or --execute to perform the edit. The --text flag controls output formatting.
 
 ## Options
 
 - `--chat-guid` `<chat-guid>`
 - `--chat-rowid` `<chat-rowid>`
-- `--experimental-ui-handoff`
-  <br>Allow bounded Messages UI editing.
 - `--message-guid` `<message-guid>`
 - `--message-rowid` `<message-rowid>`
 - `--part-index` `<part-index>`
@@ -54,7 +52,7 @@ Use --dry-run to inspect previous_text and replacement_text without a UI worker 
 
 Execution uses the shared Messages automation lease and journal. It refuses existing drafts or edit controls before navigation, requires the exact selected native part and an owned editor, and attempts each native mutation once. It does not clear or cancel a user draft. Missing or ambiguous native evidence fails closed. Both the worker and parent require persisted replacement content and a matching appended native history transition before success. This proves the observed local state, not delivery or synchronization to other devices. Older recipients may see different edit behavior.
 
-An uncertain result may leave a pending operation or an editor containing text. Inspect messages automation status and the native UI, then recover before retrying; the command does not automatically retry a send or clean up uncertain UI state. Test mode requires a labeled target, one allowed direct recipient, and a replacement that preserves the label. Native edit reliability and editor ownership across supported systems have not yet been qualified.
+An uncertain result may leave a pending operation or an editor containing text. Inspect messages automation status and the native UI, then recover before retrying; the command does not automatically retry a send or clean up uncertain UI state. Test mode requires a labeled target, one allowed direct recipient, and a replacement that preserves the label. Native reliability varies by system. Avoid using Messages while an edit runs. The selected interface element cannot independently prove the message GUID. A completion trace describes which editor controls remained visible. It never substitutes for checking the saved text and history. If an edit is unverified, check the exact message with messages get before considering another edit.
 
 ## Output
 

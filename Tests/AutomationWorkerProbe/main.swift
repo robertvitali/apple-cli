@@ -41,6 +41,25 @@ struct ProbeOperation: WorkerOperation {
                              conversationResultDigest: digest("synthetic-observed-message"))
         case "probe.refuse":
             return .refused("probe-refused")
+        case "probe.edit-trace-ack":
+            return .init(.ack, detail: "edit-persisted-verified",
+                editCompletionEvidence: WorkerEditCompletionEvidence("1|i|0|i00"))
+        case "probe.edit-trace-wrong-nonce":
+            guard InternalWorkerMain.isWorkerInvocation(CommandLine.arguments),
+                  let responseFD = Int32(CommandLine.arguments[5]), responseFD > 2,
+                  !deadline.expired else { exit(71) }
+            let zero = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+            let other = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+            let response = WorkerResponse(schemaVersion: 1, operationID: request.operationID,
+                nonce: request.nonce == zero ? other : zero, category: .ack,
+                detail: "edit-persisted-verified",
+                editCompletionEvidence: WorkerEditCompletionEvidence("1|i|0|i00"))
+            let bytes = framed(try JSONEncoder().encode(response))
+            let sent = writeAll(responseFD, bytes, until: .now() + .seconds(1))
+            exit(sent ? 0 : 71)
+        case "probe.edit-trace-fail":
+            return .init(.failed, detail: "edit-unverified",
+                editCompletionEvidence: WorkerEditCompletionEvidence("1|n|0|i70r40"))
         case "probe.refuse-unsafe-detail":
             return .refused("unsafe detail")
         case "probe.reply-inspect-detail":

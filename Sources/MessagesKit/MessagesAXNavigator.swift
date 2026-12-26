@@ -4,6 +4,8 @@ import AppleKit
 struct MessagesAXNavigator {
     typealias TargetEligibility = (any MessagesAXElement, WorkerDeadline) throws -> Bool
 
+    enum TraversalRead { case role, identifier, predicate, window, children }
+
     enum TraversalPolicy {
         case childrenAndLinks
         case childrenOnly
@@ -33,11 +35,69 @@ struct MessagesAXNavigator {
                                  expectedWindow: nil, expectedTranscript: nil, deadline: deadline).route()
     }
 
-    func captureWindowTranscript(process: MessagesAXProcess,
+    // Indices refer to the bounded discovery queue. Record physical child
+    // relationships even if a link discovered the same node first.
+    final class ChildGraph {
+        struct Node {
+            let element: any MessagesAXElement
+            let role: String
+            let identifier: String?
+        }
+        fileprivate(set) var nodes: [Node] = []
+        fileprivate(set) var children: [Int: [Int]] = [:]
+
+        fileprivate(set) var links: [Int: [Int]] = [:]
+        fileprivate(set) var parents: [Int: [Int]] = [:]
+
+        // Links can expose a detached subtree. Only recorded child edges with
+        // matching native parents establish physical ancestry.
+        func requireParent(of child: Int, deadline: WorkerDeadline) throws -> Int {
+            try checkMessagesAXDeadline(deadline)
+            guard let owners = parents[child], owners.count == 1, let parent = owners.first,
+                  let current = try nodes[child].element.parent(deadline: deadline),
+                  current.sameIdentity(as: nodes[parent].element) else {
+                throw MessagesAXNavigationError.targetDrift
+            }
+            return parent
+        }
+
+        func requireAnchor(transcript: Int, panel: any MessagesAXElement,
+                           window: any MessagesAXElement, deadline: WorkerDeadline) throws {
+            var current = try requireParent(of: transcript, deadline: deadline)
+            guard nodes[current].role == "AXGroup", nodes[current].element.sameIdentity(as: panel),
+                  nodes[0].element.sameIdentity(as: window) else {
+                throw MessagesAXNavigationError.targetDrift
+            }
+            var visited = Set<Int>()
+            while current != 0 {
+                guard visited.insert(current).inserted else { throw MessagesAXNavigationError.targetDrift }
+                current = try requireParent(of: current, deadline: deadline)
+            }
+        }
+
+
+        func descendants(of roots: [Int], deadline: WorkerDeadline) throws -> Set<Int> {
+            var visited = Set<Int>()
+            var pending = roots
+            while let index = pending.popLast() {
+                try checkMessagesAXDeadline(deadline)
+                for child in children[index] ?? [] where visited.insert(child).inserted {
+                    pending.append(child)
+                }
+            }
+            return visited
+        }
+    }
+
+    typealias InspectNode = (any MessagesAXElement, String, String?) throws -> Void
+
+    func captureWindowTranscript(process: MessagesAXProcess, graph: ChildGraph? = nil,
+                                 inspect: InspectNode? = nil,
                                  deadline: WorkerDeadline) throws -> (window: any MessagesAXElement, transcript: any MessagesAXElement) {
         let window = try uniqueRootWindow(process: process, deadline: deadline)
-        let transcripts = try collect(from: window, window: window, deadline: deadline) { _, role, identifier in
-            (role == "AXGroup" || role == "AXCollection") && identifier == "TranscriptCollectionView"
+        let transcripts = try collect(from: window, window: window, graph: graph, deadline: deadline) { node, role, identifier in
+            try inspect?(node, role, identifier)
+            return (role == "AXGroup" || role == "AXCollection") && identifier == "TranscriptCollectionView"
         }
         guard transcripts.count == 1, let transcript = transcripts.first else {
             throw MessagesAXNavigationError.targetDrift
@@ -278,32 +338,52 @@ struct MessagesAXNavigator {
                  traversalPolicy: TraversalPolicy = .childrenAndLinks,
                  requiringChildless leaf: (any MessagesAXElement)? = nil,
                  observeEdges: ((any MessagesAXElement, [any MessagesAXElement], [any MessagesAXElement]) -> Void)? = nil,
+                 graph: ChildGraph? = nil,
+                 linkedTranscript: (any MessagesAXElement)? = nil,
+                 isMessageContent: ((any MessagesAXElement, any MessagesAXElement) throws -> Bool)? = nil,
                  deadline: WorkerDeadline,
+                 inspectChildEdge: ((any MessagesAXElement, any MessagesAXElement) throws -> Void)? = nil,
+                 onReadFailure: ((TraversalRead) -> Void)? = nil,
                  matching predicate: (any MessagesAXElement, String, String?) throws -> Bool) throws -> [any MessagesAXElement] {
         guard maxTraversalNodes > 0, maxTraversalDepth >= 0, maxChildren >= 0 else {
             throw MessagesAXNavigationError.traversalLimit
         }
-        var discovered: [(element: any MessagesAXElement, depth: Int)] = [(root, 0)]
+        func read<Value>(_ phase: TraversalRead, _ body: () throws -> Value) throws -> Value {
+            do { return try body() }
+            catch { onReadFailure?(phase); throw error }
+        }
+        var discovered: [(element: any MessagesAXElement, depth: Int, transcriptContent: Bool,
+                          parent: (any MessagesAXElement)?)] = [(root, 0, false, nil)]
         var cursor = 0
         var matches: [any MessagesAXElement] = []
         while cursor < discovered.count {
             try checkMessagesAXDeadline(deadline)
-            let (next, depth) = discovered[cursor]
+            let (next, depth, transcriptContent, parent) = discovered[cursor]
             cursor += 1
-            let role = try next.role(deadline: deadline)
-            let identifier = try next.identifier(deadline: deadline)
+            let role = try read(.role) { try next.role(deadline: deadline) }
+            let identifier = try read(.identifier) { try next.identifier(deadline: deadline) }
             guard role.utf8.count <= 128, identifier.map({ $0.utf8.count <= 2048 }) ?? true else {
                 throw MessagesAXNavigationError.unknownAXValue
             }
-            if try predicate(next, role, identifier) {
+            graph?.nodes.append(.init(element: next, role: role, identifier: identifier))
+            if try read(.predicate, { try predicate(next, role, identifier) }) {
                 if let window {
-                    guard let owner = try next.window(deadline: deadline) else {
-                        throw MessagesAXNavigationError.unknownAXValue
+                    try read(.window) {
+                        guard let owner = try next.window(deadline: deadline) else {
+                            throw MessagesAXNavigationError.unknownAXValue
+                        }
+                        try checkMessagesAXDeadline(deadline)
+                        guard owner.sameIdentity(as: window) else { throw MessagesAXRouteDrift(.windowMismatch) }
                     }
-                    try checkMessagesAXDeadline(deadline)
-                    guard owner.sameIdentity(as: window) else { throw MessagesAXRouteDrift(.windowMismatch) }
                 }
-                matches.append(next)
+                if transcriptContent, let parent, let isMessageContent {
+                    guard let current = try next.parent(deadline: deadline), current.sameIdentity(as: parent),
+                          try isMessageContent(next, parent) else {
+                        throw MessagesAXNavigationError.targetDrift
+                    }
+                } else {
+                    matches.append(next)
+                }
             }
             try checkMessagesAXDeadline(deadline)
             let children: [any MessagesAXElement]
@@ -314,31 +394,53 @@ struct MessagesAXNavigator {
                 }
                 children = []
             } else {
-                children = try next.children(limit: maxChildren, deadline: deadline)
+                children = try read(.children) { try next.children(limit: maxChildren, deadline: deadline) }
             }
             try checkMessagesAXDeadline(deadline)
             guard children.count <= maxChildren else { throw MessagesAXNavigationError.traversalLimit }
-            var relationships = children
+            // A link into the retained transcript can reach sent content through its
+            // child tree. Other links can lead outside that tree, including back to
+            // a composer. Visit both paths when they reach the same element.
+            let childIsContent = transcriptContent && identifier != "messageBodyField"
+            func enqueue(_ candidate: any MessagesAXElement, asContent: Bool,
+                         parent: (any MessagesAXElement)? = nil) throws -> Int {
+                let known = try discovered.firstIndex { entry in
+                    try checkMessagesAXDeadline(deadline)
+                    return entry.transcriptContent == asContent && entry.element.sameIdentity(as: candidate)
+                }
+                if let known { return known }
+                guard discovered.count < maxTraversalNodes, depth < maxTraversalDepth else {
+                    throw MessagesAXNavigationError.traversalLimit
+                }
+                discovered.append((candidate, depth + 1, asContent, parent))
+                return discovered.count - 1
+            }
+            for child in children {
+                try inspectChildEdge?(next, child)
+                if childIsContent {
+                    try checkMessagesAXDeadline(deadline)
+                    guard let parent = try child.parent(deadline: deadline), parent.sameIdentity(as: next) else {
+                        throw MessagesAXNavigationError.targetDrift
+                    }
+                }
+                let childIndex = try enqueue(child, asContent: childIsContent, parent: childIsContent ? next : nil)
+                graph?.children[cursor - 1, default: []].append(childIndex)
+                graph?.parents[childIndex, default: []].append(cursor - 1)
+            }
             if traversalPolicy == .childrenAndLinks {
                 let remaining = maxChildren - children.count
                 let linked = try next.linkedElements(limit: remaining, deadline: deadline)
                 try checkMessagesAXDeadline(deadline)
                 guard linked.count <= remaining else { throw MessagesAXNavigationError.traversalLimit }
-                relationships += linked
                 observeEdges?(next, children, linked)
+                for candidate in linked {
+                    try checkMessagesAXDeadline(deadline)
+                    let entersTranscript = linkedTranscript.map { candidate.sameIdentity(as: $0) } ?? false
+                    let linkIndex = try enqueue(candidate, asContent: entersTranscript)
+                    graph?.links[cursor - 1, default: []].append(linkIndex)
+                }
             } else {
                 observeEdges?(next, children, [])
-            }
-            for candidate in relationships {
-                let known = try discovered.contains { entry in
-                    try checkMessagesAXDeadline(deadline)
-                    return entry.element.sameIdentity(as: candidate)
-                }
-                if known { continue }
-                guard discovered.count < maxTraversalNodes, depth < maxTraversalDepth else {
-                    throw MessagesAXNavigationError.traversalLimit
-                }
-                discovered.append((candidate, depth + 1))
             }
         }
         try checkMessagesAXDeadline(deadline)

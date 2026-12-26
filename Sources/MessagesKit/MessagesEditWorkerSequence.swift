@@ -35,15 +35,17 @@ struct MessagesEditWorkerSequence {
                 }
                 if MessagesEditVerification.matches(before: baseline, after: observed,
                                                      replacement: payload.replacement) {
-                    return .init(.ack, detail: "edit-persisted-verified")
+                    return .init(.ack, detail: "edit-persisted-verified", editCompletionEvidence: diagnostic?.completionEvidence)
                 }
                 if attempt < 59 { try pause(min(50_000_000, deadline.remainingNanoseconds)) }
             }
         } catch {
             // Only closed diagnostic categories cross the protocol; never error descriptions.
-            if let diagnostic { return .failed(diagnostic.detail(error)) }
+            if let diagnostic {
+                return .init(.failed, detail: diagnostic.detail(error), editCompletionEvidence: diagnostic.completionEvidence)
+            }
         }
-        return .failed("edit-unverified")
+        return .init(.failed, detail: "edit-unverified", editCompletionEvidence: diagnostic?.completionEvidence)
     }
 
     private func checkpoint(_ deadline: WorkerDeadline) throws {

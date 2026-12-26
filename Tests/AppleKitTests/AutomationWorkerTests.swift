@@ -676,6 +676,20 @@ struct AutomationWorkerTests {
         #expect(outcome == "protocolViolation(journal-binding)")
     }
 
+    @Test(arguments: ["nonce", "journal"])
+    func completedTraceCannotBypassBinding(_ binding: String) throws {
+        let root = try scratch.directory().appendingPathComponent("trace-binding", isDirectory: true)
+        let outcome = try launchThroughProbeParent(root: root,
+            command: binding == "journal" ? "probe.edit-trace-ack" : "probe.edit-trace-wrong-nonce",
+            mode: binding == "journal" ? "mutate" : "normal")
+        #expect(outcome == "protocolViolation(\(binding == "journal" ? "journal" : "response")-binding)")
+        try AppleAutomationJournal.withLockedJournal(root: root.path, deadline: .millisecondsFromNow(1_000)) { lease in
+            let snapshot = try lease.loadSnapshot()
+            #expect(snapshot.pending?.phase == .uncertainAfterHandoff)
+            #expect(snapshot.receipts.isEmpty)
+        }
+    }
+
     @Test(arguments: ["operationID", "nonce"])
     func workerRejectsSuffixAfterUUID(_ field: String) throws {
         #expect(try directProtocolOutcome("suffix-" + field) == "exit(70)|response=none")
@@ -825,6 +839,7 @@ struct AutomationWorkerTests {
         for (command, prefix) in [
             ("probe.refuse", "childRefusedOrFailed(probe-refused)"),
             ("probe.refuse-unsafe-detail", "childRefusedOrFailed(refused)"),
+            ("probe.edit-trace-fail", "childRefusedOrFailed(edit-unverified; edit-completion=1|n|0|i70r40)"),
             ("probe.verify-false", "verificationFailed"),
             ("probe.verify-throw", "childRefusedOrFailed(unsupported-command)"),
             ("probe.verify-sleep", "timedOut"),

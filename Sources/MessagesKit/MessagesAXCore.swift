@@ -195,7 +195,7 @@ struct MessagesAXRoute {
     }
 
     func proveDescendant(_ node: any MessagesAXElement, of ancestor: any MessagesAXElement,
-                         deadline: WorkerDeadline) throws {
+                         inspectChild: ((any MessagesAXElement) throws -> Void)? = nil, deadline: WorkerDeadline) throws {
         var current = node
         var seen: [any MessagesAXElement] = []
         for _ in 0...32 {
@@ -218,6 +218,12 @@ struct MessagesAXRoute {
             let children = try parent.children(limit: 256, deadline: deadline)
             guard children.count <= 256, children.filter({ $0.sameIdentity(as: current) }).count == 1 else {
                 throw MessagesAXNavigationError.targetDrift
+            }
+            if let inspectChild {
+                for child in children {
+                    try checkMessagesAXDeadline(deadline)
+                    try inspectChild(child)
+                }
             }
             current = parent
         }

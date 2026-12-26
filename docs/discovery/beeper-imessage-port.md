@@ -232,8 +232,65 @@ must retain their identities and relationships. Refuse competing selection and
 require one uniquely owned sibling editor with unchanged field, confirm and
 cancel controls. Before replacement, confirmation must be disabled; after
 replacement, require the same confirmation to become enabled. Text equality is
-only a consistency check. Missing, replaced or ambiguous objects are terminal
-failures. Native qualification must demonstrate container identity across first
+only a consistency check. Before and including confirmation, missing, replaced
+or ambiguous objects are terminal failures. After the single confirmation,
+observe completion without repeating replacement or confirmation. Retained editor
+controls may disappear separately or become disabled; remaining retained controls
+mean completion is pending. Replacement, foreign or ambiguous controls, changed
+anchors, competing selection, unrelated drafts and unknown AX reads remain
+terminal, except for a missing parent on a retained editor control after
+confirmation. The native adapter treats a parent with no value or an unsupported
+parent attribute as missing. In either case, one fresh bounded scan must prove
+all retained controls absent, with unchanged anchors and no editor or draft. A still-present parentless control
+or a thrown AX error remains terminal. An observed contradictory role on a retained
+control remains terminal even if that control subsequently disappears. This
+includes roles read while following composer links. The completion scan checks
+the parent that listed each retained control. Pending anchor checks retain
+foreign-editor observations, and the final composer walk checks retained
+control identity even when a control has lost its label. Final ancestry checks refuse a
+new branch whose children were absent from window discovery. For a retained field observed as a text area,
+the failure can also report whether its identifier matched the transcript balloon
+or message composer. This observation does not establish ownership. The final
+inactivity and anchor checks reject reappearing editor controls and newly
+observed drafts. During completion
+an unowned cancel button with the exact edit title also prevents confirmation
+of editor closure. Require
+absence of retained editor controls and an inactive/draft check
+under the unchanged route, within sixteen observations and fifteen pauses, the
+deadline and cancellation checks. UI disappearance alone is not success: the
+parent still independently verifies the persisted replacement and edit history.
+Before navigation, the draft check scans each empty composer. An empty composer
+can pass without a visible transcript. Any reachable attachment blocks the edit.
+After the route is retained, the scan may exclude attachments belonging to its
+transcript. This requires exactly one transcript in the window child tree. It
+must belong to that window and match the retained transcript. The scan checks
+each transcript child’s parent. Only ignore attachment evidence if the item
+or its immediate parent also exposes a localized Edit or Reply action.
+An attachment reachable by another link still
+blocks the edit. An unexpected composer role stops the edit in either phase.
+A bounded completion trace may accompany verification or failure text. It contains
+only version, completion path, truncation and up to 32 control-presence observations;
+it never contains target values or native object addresses. Path `i` records initial
+absence, `r` records absence on the missing-parent rescan, and `n` records no completed
+path. The decoder permits up to 16 initial scans in a complete history and
+one terminal missing-parent rescan. It also recognizes a truncated 32-scan
+diagnostic prefix without assigning a completion path or field observation.
+Each scan records initial/rescan phase, a field/confirm/cancel presence bitmask
+(1/2/4), and foreign-control presence. Truncation clears the completion path. Missing
+or malformed evidence is unknown, never proof of absence. The trace does not change
+ACK requirements, persisted verification, uncertainty handling or mutation counts.
+A verified edit ACK can carry a trace only if it records a completed path.
+Only edit outcomes can carry the trace. A failure before completion can carry
+an empty history. Sixteen completed initial scans leave room only for a terminal
+rescan. A recorded nonempty rescan can explain a rescan refusal.
+A failed scan can carry earlier observations. A failed rescan requires a
+preceding initial scan that saw retained controls and no foreign control.
+If the rescan finishes and finds a control, its trace records that observation
+and reports target drift.
+The empty trace `1|n|0|` means no completed control-presence scan was recorded.
+The `verification` string is explanatory text and may include this diagnostic
+suffix; its prose is not a stable machine identifier.
+Native qualification must demonstrate container identity across first
 and repeat edits; these relationships still do not independently prove the
 requested message GUID or causal selection completion.
 
