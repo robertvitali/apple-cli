@@ -7,6 +7,21 @@ if InternalWorkerMain.isWorkerInvocation(CommandLine.arguments) {
     exit(InternalWorkerMain.run(arguments: CommandLine.arguments, registry: MessagesReplyComposerProbeWorkerRegistry()))
 }
 
+// Resolve the path only. Opening a journal here would touch operator state.
+if CommandLine.arguments.dropFirst().first == "--check-account-journal" {
+    let arguments = CommandLine.arguments
+    guard (2...3).contains(arguments.count),
+          let account = getpwuid(getuid()), let home = String(validatingCString: account.pointee.pw_dir) else { exit(1) }
+    if arguments.count == 3 {
+        let expected = URL(fileURLWithPath: arguments[2]).resolvingSymlinksInPath().path
+        let observed = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+        let accountHome = URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+        guard observed.utf8.elementsEqual(expected.utf8), !observed.utf8.elementsEqual(accountHome.utf8) else { exit(2) }
+    }
+    guard let root = try? MessagesReplyComposerProbeParent.productionStateRoot() else { exit(1) }
+    exit(root == home + "/.apple-cli-messages-automation" ? 0 : 1)
+}
+
 private func printJSON(_ value: MessagesReplyAttachmentProbePrivateResult) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]

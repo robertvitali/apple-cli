@@ -98,8 +98,9 @@ struct MessagesEdit: ParsableCommand {
             guard experimentalUIHandoff else {
                 throw AppleError.validation("pass --experimental-ui-handoff to execute an edit")
             }
+            let stateRoot = try dependencies.messagesAutomationStateRoot()
             let outcome = try dependencies.launchObservedWorker(WorkerObservedAction(
-                stateRoot: dependencies.messagesAutomationStateRoot(), deadline: deadline, isCancelled: isCancelled,
+                stateRoot: stateRoot, deadline: deadline, isCancelled: isCancelled,
                 resolveWithContext: { context in
                     let fresh = try resolve(databasePath: databasePath, gate: gate, now: now(),
                         deadline: context.deadline, isCancelled: { context.isCancelled })

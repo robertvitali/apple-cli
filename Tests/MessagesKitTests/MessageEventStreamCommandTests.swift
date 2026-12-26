@@ -31,6 +31,12 @@ struct MessageEventStreamCommandTests {
         }
     }
 
+    @Test func automationCommandsAndWorkerUseAccountJournal() throws {
+        let expected = try MessageEventWatchRegistry.currentUser().parent + "/.apple-cli-messages-automation"
+        #expect(try MessagesCommandDependencies.live.messagesAutomationStateRoot() == expected)
+        #expect(try MessagesReplyComposerProbeParent.productionStateRoot() == expected)
+    }
+
     @Test func usesTheCurrentAccountForBothCommands() throws {
         let registry = try MessageEventWatchRegistry.currentUser()
         let storage = try MessageEventWatchStorage.currentUser()

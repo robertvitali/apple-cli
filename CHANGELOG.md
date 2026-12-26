@@ -733,6 +733,14 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- Messages automation accepts a CLI launched or adopted by the system process
+  (PID 1). Its worker still stops when the CLI exits.
+- Messages automation now shares one lock and pending journal under the macOS
+  account home. If you used a Foundation home override, stop older automation
+  processes and inspect pending operations with the previous CLI under each
+  override before upgrading. Reconcile outstanding operations before resuming.
+  The new CLI leaves redirected journals in place.
+
 - The `messages.reply.send` worker rejects unrecognized top-level request fields,
   so it cannot silently drop a newer caller’s thread constraint.
 

@@ -115,8 +115,9 @@ struct MessagesAttachmentRetrieve: ParsableCommand {
             guard experimentalUIHandoff else {
                 throw AppleError.validation("pass --experimental-ui-handoff to execute attachment retrieval")
             }
+            let stateRoot = try dependencies.messagesAutomationStateRoot()
             let outcome = try dependencies.launchObservedWorker(WorkerObservedAction(
-                stateRoot: dependencies.messagesAutomationStateRoot(), deadline: deadline, isCancelled: isCancelled,
+                stateRoot: stateRoot, deadline: deadline, isCancelled: isCancelled,
                 resolveWithContext: { context in
                     let fresh = try resolve(dependencies: dependencies, databasePath: databasePath, gate: gate,
                                             deadline: context.deadline, isCancelled: { context.isCancelled })

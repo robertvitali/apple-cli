@@ -361,7 +361,7 @@ private func runReplySend(global: GlobalOptions, dependencies: MessagesCommandDe
             }
         }
         try checkBudget()
-        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let stateRoot = try dependencies.messagesAutomationStateRoot()
         let observation = ReplyObservation()
         func cleanupBeforeCompletedPreflight() {
             guard !observation.hasStartingCleanState() else { return }

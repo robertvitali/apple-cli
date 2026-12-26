@@ -5,10 +5,12 @@ import Foundation
 private let reactionRowLimit = 512
 
 enum MessagesAutomationState {
-    static func productionRoot() -> String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".apple-cli-messages-automation", isDirectory: true)
-            .path
+    static func productionRoot() throws -> String {
+        do {
+            return try MessageEventWatchRegistry.currentAccountHome() + "/.apple-cli-messages-automation"
+        } catch {
+            throw AppleAutomationJournal.Error.unsafeStateDirectory
+        }
     }
 }
 
@@ -552,7 +554,7 @@ private func runReactionMutation(global: GlobalOptions, dependencies: MessagesCo
             return
         }
 
-        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let stateRoot = try dependencies.messagesAutomationStateRoot()
         let observation = ReactionMutationObservation()
         let outcome = try dependencies.launchObservedWorker(WorkerObservedAction(
             stateRoot: stateRoot,
@@ -731,7 +733,8 @@ struct ReactionRemove: ParsableCommand, ReactionWriteOptions {
 private func emitAutomationStatus(view: AutomationStatusView, global: GlobalOptions,
                                   dependencies: MessagesCommandDependencies) throws {
     try runGuarded(tool: tool) {
-        let data = try readAutomationStatus(root: dependencies.messagesAutomationStateRoot(), view: view)
+        let stateRoot = try dependencies.messagesAutomationStateRoot()
+        let data = try readAutomationStatus(root: stateRoot, view: view)
         try emit(global, data) {
             guard let pending = data.pending else { return "No pending Messages automation operation." }
             return "Pending Messages automation operation \(pending.operation_id.uuidString) (\(pending.operation_type), \(pending.phase))."
@@ -773,7 +776,8 @@ struct MessagesAutomationRecover: ParsableCommand {
         try runGuarded(tool: tool) {
             guard let id = AppleAutomationJournal.parseUUID(opID) else { throw AppleError.validation("op-id must be a UUID") }
             let willExecute = try global.willExecute(defaultDryRun: false)
-            let data = try recoverReaction(root: dependencies.messagesAutomationStateRoot(),
+            let stateRoot = try dependencies.messagesAutomationStateRoot()
+            let data = try recoverReaction(root: stateRoot,
                                            operationID: id,
                                            acknowledged: acknowledgePossibleLateEffects,
                                            willExecute: willExecute)

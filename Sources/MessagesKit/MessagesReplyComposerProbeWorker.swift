@@ -420,7 +420,7 @@ private struct MessagesReplyComposerResolvedParentTarget {
 }
 
 package enum MessagesReplyComposerProbeParent {
-    package static func productionStateRoot() -> String { MessagesAutomationState.productionRoot() }
+    package static func productionStateRoot() throws -> String { try MessagesAutomationState.productionRoot() }
 
     package static func payloadDataForAttachmentDraft(base request: MessagesReplyComposerProbeRequest,
                                                       rawFilePath: String,

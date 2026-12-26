@@ -19,6 +19,10 @@ struct MessageEventWatchRegistry {
     }
 
     static func currentUser() throws -> Self {
+        try Self(parent: currentAccountHome(), name: ".apple-cli-messages-events")
+    }
+
+    static func currentAccountHome() throws -> String {
         // Foundation's current-user home honors process environment overrides.
         // Resolve the real account before opening or retiring private state.
         let uid = getuid()
@@ -36,7 +40,10 @@ struct MessageEventWatchRegistry {
                 }
                 return path
             }
-            if let home { return try Self(parent: home, name: ".apple-cli-messages-events") }
+            if let home {
+                guard absolute(home) else { throw Failure.invalidLocation }
+                return home
+            }
             guard size < 1 << 20 else { throw Failure.invalidLocation }
             size *= 2
         }

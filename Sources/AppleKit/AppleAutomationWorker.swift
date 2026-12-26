@@ -520,6 +520,8 @@ package enum WorkerProtocolError: Error, Equatable, CustomStringConvertible {
 }
 
 enum WorkerFrameIO {
+    enum Endpoint { case caller, worker }
+
     static let requestCap = 64 * 1024
     static let responseCap = 16 * 1024
 
@@ -537,14 +539,14 @@ enum WorkerFrameIO {
     }
 
     static func writeFrame(_ data: Data, to fd: Int32, cap: Int, io: any ScriptProcessIO,
-                           deadline: WorkerDeadline, isCancelled: () -> Bool = { false }) throws {
+                           deadline: WorkerDeadline, endpoint: Endpoint = .worker, isCancelled: () -> Bool = { false }) throws {
         guard data.count <= cap else { throw WorkerProtocolError.frameTooLarge }
         var header = UInt32(data.count).bigEndian
         var bytes = Data(bytes: &header, count: 4)
         bytes.append(data)
         var offset = 0
         while offset < bytes.count {
-            try throwIfParentDeadOrChildExited(deadline: deadline, isCancelled: isCancelled)
+            try checkExchange(deadline: deadline, endpoint: endpoint, isCancelled: isCancelled)
             var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             let ready = poll(&p, 1, deadline.pollMilliseconds)
             if ready < 0 {
@@ -568,13 +570,13 @@ enum WorkerFrameIO {
     }
 
     static func readOneFrameThenEOF(from fd: Int32, cap: Int, io: any ScriptProcessIO,
-                                    deadline: WorkerDeadline, isCancelled: () -> Bool = { false }) throws -> Data {
+                                    deadline: WorkerDeadline, endpoint: Endpoint = .worker, isCancelled: () -> Bool = { false }) throws -> Data {
         var storage = Data()
         var expected: Int?
         var returnedFrame: Data?
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
-            try throwIfParentDeadOrChildExited(deadline: deadline, isCancelled: isCancelled)
+            try checkExchange(deadline: deadline, endpoint: endpoint, isCancelled: isCancelled)
             if let frame = returnedFrame {
                 var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 let ready = poll(&p, 1, deadline.pollMilliseconds)
@@ -626,10 +628,12 @@ enum WorkerFrameIO {
         }
     }
 
-    static func throwIfParentDeadOrChildExited(deadline: WorkerDeadline, isCancelled: () -> Bool = { false }) throws {
+    static func checkExchange(deadline: WorkerDeadline, endpoint: Endpoint, parentPID: pid_t = getppid(),
+                              isCancelled: () -> Bool = { false }) throws {
         if isCancelled() { throw WorkerProtocolError.cancelled }
         if deadline.expired { throw WorkerProtocolError.deadlineExpired }
-        if getppid() == 1 { throw WorkerProtocolError.parentIdentityMismatch }
+        // Only the hidden worker depends on the continued presence of its launching CLI.
+        if endpoint == .worker && parentPID == 1 { throw WorkerProtocolError.parentIdentityMismatch }
     }
 
     static func isRetryable(_ error: any Error) -> Bool {
@@ -670,7 +674,7 @@ package enum InternalWorkerMain {
             let io = DarwinScriptProcessIO()
             defer { try? io.close(requestFD); try? io.close(responseFD) }
             let requestData = try WorkerFrameIO.readOneFrameThenEOF(from: requestFD, cap: WorkerFrameIO.requestCap,
-                                                                    io: io, deadline: .millisecondsFromNow(1_000))
+                                                                    io: io, deadline: .millisecondsFromNow(1_000), endpoint: .worker)
             let request = try JSONDecoder().decode(WorkerRequest.self, from: requestData)
             guard request.schemaVersion == 1 else { throw WorkerProtocolError.malformedFrame }
             guard validateParent(request.parent), validateWorkerExecutable(request.workerExecutable, sameExecutableAs: request.parent) else { throw WorkerProtocolError.parentIdentityMismatch }
@@ -685,7 +689,7 @@ package enum InternalWorkerMain {
                                           conversationResultDigest: result.conversationResultDigest)
             let responseData = try JSONEncoder().encode(response)
             try WorkerFrameIO.writeFrame(responseData, to: responseFD, cap: WorkerFrameIO.responseCap,
-                                         io: io, deadline: request.deadline)
+                                         io: io, deadline: request.deadline, endpoint: .worker)
             return 0
         } catch {
             return 70
@@ -1316,10 +1320,10 @@ package struct WorkerLauncher {
             closeOwned(req.read); closeOwned(resp.write); closeOwned(null)
             try beforeSend()
             try WorkerFrameIO.writeFrame(encoded, to: req.write, cap: WorkerFrameIO.requestCap, io: io,
-                                         deadline: frame.deadline, isCancelled: isCancelled)
+                                         deadline: frame.deadline, endpoint: .caller, isCancelled: isCancelled)
             closeOwned(req.write)
             let data = try WorkerFrameIO.readOneFrameThenEOF(from: resp.read, cap: WorkerFrameIO.responseCap, io: io,
-                                                             deadline: frame.deadline, isCancelled: isCancelled)
+                                                             deadline: frame.deadline, endpoint: .caller, isCancelled: isCancelled)
             closeOwned(resp.read)
             let response = try JSONDecoder().decode(WorkerResponse.self, from: data)
             cleanup(killChild: false)

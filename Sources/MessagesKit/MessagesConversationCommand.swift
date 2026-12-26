@@ -188,8 +188,9 @@ struct MessagesConversationCreate: ParsableCommand {
             }
             // No authoritative contact or database read happens before the
             // launcher's lease and pending-operation gate call resolveWithContext.
+            let stateRoot = try dependencies.messagesAutomationStateRoot()
             let session = MessagesConversationExecution(inputs: input.recipients, message: message, service: input.service,
-                gate: gate, databasePath: databasePath, stateRoot: dependencies.messagesAutomationStateRoot(),
+                gate: gate, databasePath: databasePath, stateRoot: stateRoot,
                 deadline: deadline, isCancelled: isCancelled, loadContacts: loadContacts)
             let outcome: WorkerObservedOutcome
             do { outcome = try dependencies.launchObservedWorker(session.action()) }

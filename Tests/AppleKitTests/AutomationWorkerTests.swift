@@ -111,9 +111,11 @@ struct AutomationWorkerTests {
         }
     }
 
-    private func setNonblocking(_ fd: Int32) {
+    private func setNonblocking(_ fd: Int32) throws {
         let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw DarwinScriptProcessIO.posixError(errno)
+        }
     }
 
     private func drain(_ fd: Int32, into data: inout Data, cap: Int = 64 * 1024) throws {
@@ -135,121 +137,81 @@ struct AutomationWorkerTests {
         }
     }
 
-    private enum ReapResult {
-        case running
-        case exited(Int32)
-        case unavailable
-    }
-
-    private func reap(_ pid: pid_t) -> ReapResult {
-        var status: Int32 = 0
-        while true {
-            let waited = waitpid(pid, &status, WNOHANG)
-            if waited == pid { return .exited(status) }
-            if waited == 0 { return .running }
-            if errno == EINTR { continue }
-            return .unavailable
-        }
-    }
-
-    private func runProbe(_ arguments: [String], timeout: Double = 5.0) throws -> ProbeRun {
-        let executable = try probeURL()
-        var attributes: posix_spawnattr_t?
-        var actions: posix_spawn_file_actions_t?
-        func check(_ code: Int32, _ step: String) throws {
-            guard code == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSLocalizedDescriptionKey: step]) }
-        }
-        try check(posix_spawnattr_init(&attributes), "spawn attributes")
-        defer { posix_spawnattr_destroy(&attributes) }
-        try check(posix_spawn_file_actions_init(&actions), "spawn actions")
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        var mask = sigset_t()
-        var defaults = sigset_t()
-        sigemptyset(&mask)
-        sigfillset(&defaults)
-        try check(posix_spawnattr_setsigmask(&attributes, &mask), "signal mask")
-        try check(posix_spawnattr_setsigdefault(&attributes, &defaults), "signal defaults")
-        try check(posix_spawnattr_setpgroup(&attributes, 0), "process group")
-        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)), "spawn flags")
-
-        var stdoutPipe: [Int32] = [-1, -1]
-        var stderrPipe: [Int32] = [-1, -1]
+    private func runProbe(_ arguments: [String], timeout: Double = 5.0, executableURL: URL? = nil,
+                          didSpawn: (pid_t) -> Void = { _ in }) throws -> ProbeRun {
+        let executable = try executableURL ?? probeURL()
+        let children = DarwinScriptProcessChildren()
+        let io = DarwinScriptProcessIO()
         let descriptors = DescriptorSet()
         defer { descriptors.closeAll() }
-        guard pipe(&stdoutPipe) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        stdoutPipe[0] = descriptors.insert(stdoutPipe[0])
-        stdoutPipe[1] = descriptors.insert(stdoutPipe[1])
-        guard pipe(&stderrPipe) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        stderrPipe[0] = descriptors.insert(stderrPipe[0])
-        stderrPipe[1] = descriptors.insert(stderrPipe[1])
-        let null = descriptors.insert(open("/dev/null", O_RDONLY | O_CLOEXEC))
-        guard null >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        setNonblocking(stdoutPipe[0])
-        setNonblocking(stderrPipe[0])
-        try check(posix_spawn_file_actions_adddup2(&actions, null, STDIN_FILENO), "stdin")
-        try check(posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO), "stdout")
-        try check(posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], STDERR_FILENO), "stderr")
-        let strings = ([executable.path] + arguments).map { strdup($0) }
-        defer { strings.forEach { free($0) } }
-        var argv = strings
-        argv.append(nil)
-        var pid: pid_t = 0
-        let path = executable.path
-        try check(argv.withUnsafeMutableBufferPointer { posix_spawn(&pid, path, &actions, &attributes, $0.baseAddress!, environ) }, "spawn")
-        descriptors.close(stdoutPipe[1]); stdoutPipe[1] = -1
-        descriptors.close(stderrPipe[1]); stderrPipe[1] = -1
+        func capturePipe() throws -> (read: Int32, write: Int32) {
+            let pair = try io.pipe()
+            let read = descriptors.insert(pair.read)
+            let write = descriptors.insert(pair.write)
+            try setNonblocking(read)
+            return (read, write)
+        }
+        let output = try capturePipe()
+        let errorOutput = try capturePipe()
+        let input = descriptors.insert(try io.nullInput())
+        let invocation = ScriptInvocation(executablePath: executable.path, arguments: arguments)
+        let pid = try children.spawn(invocation, input: input, output: output.write, error: errorOutput.write)
+        descriptors.close(input)
+        descriptors.close(output.write)
+        descriptors.close(errorOutput.write)
 
+        var ownsChild = true
+        var status: Int32?
+        func collectStatus() {
+            // The only consuming wait. No signal may follow it, even if reaping is deferred.
+            ownsChild = false
+            let deadline = DispatchTime.now() + 1.0
+            repeat {
+                var raw: Int32 = 0
+                let waited = waitpid(pid, &raw, WNOHANG)
+                if waited == pid { status = raw; return }
+                if waited == -1 && errno == ECHILD { return }
+                usleep(10_000)
+            } while DispatchTime.now() < deadline
+            ScriptEventualReaper.shared.accept(ScriptPendingReap(pid: pid, reaper: children.reaper))
+        }
+        func terminateAndCollect() {
+            do {
+                // WNOWAIT keeps the leader's identity reserved during group cleanup.
+                _ = try children.observe(pid)
+                try? children.signal(group: pid, signal: SIGTERM)
+                let deadline = DispatchTime.now() + 1.0
+                while try children.observe(pid) == nil, DispatchTime.now() < deadline {
+                    usleep(10_000)
+                }
+                try? children.signal(group: pid, signal: SIGKILL)
+            } catch {
+                // An unavailable child no longer authorizes group signals.
+            }
+            collectStatus()
+        }
+        defer { if ownsChild { terminateAndCollect() } }
+        didSpawn(pid)
         let deadline = DispatchTime.now() + timeout
         var stdout = Data()
         var stderr = Data()
-        var status: Int32?
         var timedOut = false
-        var transferredReap = false
-        func transferReapIfNeeded() {
-            guard status == nil, !transferredReap, pid > 1 else { return }
-            transferredReap = true
-            ScriptEventualReaper.shared.accept(ScriptPendingReap(pid: pid, reaper: DarwinScriptProcessReaper()))
-        }
         while true {
-            try drain(stdoutPipe[0], into: &stdout)
-            try drain(stderrPipe[0], into: &stderr)
-            switch reap(pid) {
-            case .exited(let observed): status = observed
-            case .unavailable: timedOut = true
-            case .running: break
+            try drain(output.read, into: &stdout)
+            try drain(errorOutput.read, into: &stderr)
+            if try children.observe(pid) != nil {
+                collectStatus()
+                break
             }
-            if status != nil || timedOut && DispatchTime.now() < deadline { break }
             if DispatchTime.now() >= deadline {
                 timedOut = true
-                if case .running = reap(pid), pid > 1, pid != getpgrp() { kill(-pid, SIGTERM) }
-                let term = DispatchTime.now() + 1.0
-                while status == nil && DispatchTime.now() < term {
-                    try drain(stdoutPipe[0], into: &stdout)
-                    try drain(stderrPipe[0], into: &stderr)
-                    switch reap(pid) {
-                    case .exited(let observed): status = observed
-                    case .unavailable: break
-                    case .running: usleep(10_000)
-                    }
-                }
-                if status == nil, case .running = reap(pid), pid > 1, pid != getpgrp() { kill(-pid, SIGKILL) }
-                let killDeadline = DispatchTime.now() + 1.0
-                while status == nil && DispatchTime.now() < killDeadline {
-                    try drain(stdoutPipe[0], into: &stdout)
-                    try drain(stderrPipe[0], into: &stderr)
-                    switch reap(pid) {
-                    case .exited(let observed): status = observed
-                    case .unavailable: break
-                    case .running: usleep(10_000)
-                    }
-                }
-                if status == nil { transferReapIfNeeded() }
+                terminateAndCollect()
                 break
             }
             usleep(10_000)
         }
-        try drain(stdoutPipe[0], into: &stdout)
-        try drain(stderrPipe[0], into: &stderr)
+        try drain(output.read, into: &stdout)
+        try drain(errorOutput.read, into: &stderr)
         return ProbeRun(status: status, timedOut: timedOut,
                         stdout: String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
                         stderr: String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -277,6 +239,97 @@ struct AutomationWorkerTests {
         #expect(!result.timedOut)
         #expect(result.exitCode == 0)
         return result.stdout
+    }
+
+    @Test(arguments: [false, true])
+    func adoptedCallerCompletesObservedExchange(forceExpiry: Bool) throws {
+        let root = try scratch.directory().appendingPathComponent("journal", isDirectory: true)
+        let probe = try probeURL()
+        // Arm the adopted process's own expiry before it can run or wait for the supervisor.
+        let adopt = """
+        import os, signal, sys, time
+        pid_out, gate = map(int, sys.argv[1:3])
+        child = os.fork()
+        if child:
+            os.write(pid_out, str(child).encode())
+            os._exit(0)
+        os.close(pid_out)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        signal.setitimer(signal.ITIMER_REAL, float(sys.argv[3]))
+        if os.read(gate, 1) != b"G":
+            os._exit(74)
+        os.close(gate)
+        if os.getppid() != 1:
+            os._exit(75)
+        os.execv(sys.argv[4], sys.argv[4:])
+        """
+        // Keep stdout on the probe runner's bounded pipe. Observe the exact held PID before
+        // releasing its gate. The kernel exit event covers the adopted process, even on expiry.
+        let supervise = """
+        import os, select, signal, subprocess, sys
+        from contextlib import closing
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        signal.alarm(8)
+        pid_in, pid_out = os.pipe()
+        gate_in, gate_out = os.pipe()
+        with subprocess.Popen([sys.executable, "-c", sys.argv[1], str(pid_out),
+                               str(gate_in), *sys.argv[2:]], pass_fds=(pid_out, gate_in)) as middle:
+            os.close(pid_out)
+            os.close(gate_in)
+            if middle.wait(timeout=2) != 0:
+                sys.exit(76)
+            child = int(os.read(pid_in, 24))
+            os.close(pid_in)
+            with closing(select.kqueue()) as queue:
+                watch = select.kevent(child, filter=select.KQ_FILTER_PROC,
+                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      fflags=select.KQ_NOTE_EXIT)
+                queue.control([watch], 0, 0)
+                os.write(gate_out, b"G")
+                os.close(gate_out)
+                events = queue.control([], 1, 6)
+                if len(events) != 1 or events[0].ident != child or not events[0].fflags & select.KQ_NOTE_EXIT:
+                    sys.exit(77)
+        """
+        let command = forceExpiry ? "probe.verify-sleep" : "probe.empty"
+        let result = try runProbe(["-c", supervise, adopt, forceExpiry ? "1" : "4", probe.path,
+                                   "--observed-run", root.path, command, "adopted"],
+                                  timeout: 10, executableURL: URL(fileURLWithPath: "/usr/bin/python3"))
+        #expect(!result.timedOut)
+        // The supervisor exits successfully only after observing the adopted process's exit.
+        #expect(result.exitCode == 0)
+        if forceExpiry {
+            #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("verify-entered").path))
+            #expect(result.stdout.isEmpty)
+            try AppleAutomationJournal.withLockedJournal(root: root.path, deadline: .millisecondsFromNow(1_000)) { lease in
+                let state = try lease.loadSnapshot()
+                #expect(state.pending?.phase == .uncertainAfterHandoff)
+                #expect(state.receipts.isEmpty)
+            }
+        } else {
+            #expect(result.stdout.hasPrefix("observedState("))
+            #expect(result.stdout.hasSuffix("|pending=none|receipts=observedState"))
+        }
+    }
+
+    @Test func onlyWorkerFrameIORequiresItsLaunchingParent() throws {
+        let deadline = WorkerDeadline.millisecondsFromNow(5_000)
+        try WorkerFrameIO.checkExchange(deadline: deadline, endpoint: .caller, parentPID: 1)
+        try WorkerFrameIO.checkExchange(deadline: deadline, endpoint: .worker, parentPID: getpid())
+        #expect(throws: WorkerProtocolError.parentIdentityMismatch) {
+            try WorkerFrameIO.checkExchange(deadline: deadline, endpoint: .worker, parentPID: 1)
+        }
+        for endpoint in [WorkerFrameIO.Endpoint.caller, .worker] {
+            #expect(throws: WorkerProtocolError.cancelled) {
+                try WorkerFrameIO.checkExchange(deadline: deadline, endpoint: endpoint,
+                                                parentPID: 1, isCancelled: { true })
+            }
+            #expect(throws: WorkerProtocolError.deadlineExpired) {
+                try WorkerFrameIO.checkExchange(deadline: .millisecondsFromNow(0), endpoint: endpoint, parentPID: 1)
+            }
+        }
     }
 
     @Test("worker frame reader rejects malformed partial oversize and trailing frames")
@@ -506,6 +559,49 @@ struct AutomationWorkerTests {
             _ = try WorkerFrameIO.readOneFrameThenEOF(from: pair.read, cap: WorkerFrameIO.responseCap, io: io, deadline: .millisecondsFromNow(100))
             Issue.record("ACK without EOF should not be accepted")
         } catch WorkerProtocolError.deadlineExpired {}
+    }
+
+    @Test func overriddenFoundationHomePreservesAccountJournal() throws {
+        let temporaryHome = try scratch.directory()
+        let probe = try probeURL().deletingLastPathComponent().appendingPathComponent("MessagesReplyComposerProbe")
+        let command = ["CFFIXED_USER_HOME=" + temporaryHome.path, probe.path, "--check-account-journal"]
+        let env = URL(fileURLWithPath: "/usr/bin/env")
+        let result = try runProbe(command + [temporaryHome.path], executableURL: env)
+        #expect(!result.timedOut)
+        #expect(result.exitCode == 0)
+        let mismatch = try runProbe(command + [temporaryHome.appendingPathComponent("other").path], executableURL: env)
+        #expect(!mismatch.timedOut)
+        #expect(mismatch.exitCode == 2)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temporaryHome.path).isEmpty)
+    }
+
+    @Test func outputLimitReapsProbeBeforeReturning() throws {
+        var child: pid_t = 0
+        do {
+            _ = try runProbe([], executableURL: URL(fileURLWithPath: "/usr/bin/yes")) { child = $0 }
+            Issue.record("expected output limit error")
+        } catch {
+            #expect((error as NSError).domain == "AutomationWorkerProbe")
+            #expect((error as NSError).code == 1)
+        }
+        try #require(child > 1)
+        var status: Int32 = 0
+        let waited = waitpid(child, &status, WNOHANG)
+        let waitError = errno
+        // Clean up even when running against an older, failing harness.
+        if waited == 0 {
+            _ = kill(child, SIGKILL)
+            while waitpid(child, &status, 0) == -1 && errno == EINTR {}
+        }
+        #expect(waited == -1 && waitError == ECHILD)
+    }
+
+    @Test func envProbeReapsItsDirectChildOnTimeout() throws {
+        let result = try runProbe(["/bin/sleep", "10"], timeout: 0.2,
+                                  executableURL: URL(fileURLWithPath: "/usr/bin/env"))
+        #expect(result.timedOut)
+        let status = try #require(result.status)
+        #expect([SIGTERM, SIGKILL].contains(status & 0x7f))
     }
 
     @Test("same executable parent mode can launch one hidden-fd worker and receive an ACK")

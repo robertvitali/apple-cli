@@ -61,7 +61,7 @@ struct MessagesCommandDependencies: Sendable {
     var addressBookDiagnostic: @Sendable () -> AddressBook.Diagnostic
     var accessibilityDiagnostic: @Sendable () -> Permissions.AccessibilityPreflight
     var hasFullDiskAccess: @Sendable () -> Bool
-    var messagesAutomationStateRoot: @Sendable () -> String
+    var messagesAutomationStateRoot: @Sendable () throws -> String
     var requireReplyFileBuild: @Sendable () throws -> Void
     var requireEmptyReplyClipboard: @Sendable (WorkerDeadline) throws -> Void
     var launchObservedWorker: @Sendable (WorkerObservedAction) throws -> WorkerObservedOutcome

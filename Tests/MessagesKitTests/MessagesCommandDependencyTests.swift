@@ -2773,6 +2773,24 @@ struct MessagesCommandDependencyTests {
         #expect(!launched.value)
     }
 
+    @Test func accountLookupFailureStopsReactionBeforeWorkerLaunch() throws {
+        let fx = try ChatFixture()
+        try fx.addReactionColumns()
+        try fx.insertReactionTarget(rowid: 70, guid: "reaction-target")
+        var deps = reactionDependencies(fx) { _ in
+            Issue.record("launched a worker after account lookup failed")
+            return .timedOut
+        }
+        deps.messagesAutomationStateRoot = { throw AppleAutomationJournal.Error.unsafeStateDirectory }
+        let result = try captureCommand {
+            try ReactionSet.parse(["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2",
+                                   "--reaction", "like", "--execute", "--test-mode"])
+                .run(dependencies: deps)
+        }
+        #expect(result.exitCode != nil)
+        #expect(try errorPayload(from: result.stdout)["message"] as? String == "unsafe-state-directory")
+    }
+
     @Test(arguments: ["edge", "NUMERIC", "BLOB", "untyped"], [false, true])
     func malformedReactionHistoryRefusesBeforeWorker(_ declaration: String, _ remove: Bool) throws {
         let fx = try ChatFixture()
@@ -4874,7 +4892,7 @@ struct MessagesCommandDependencyTests {
             throw MessagesReplyComposerAXError.replyAttachmentClipboardNotEmpty
         }
         let args = ["--chat-rowid", "3", "--message-rowid", "70", "--part-index", "2", "--file", file.path, "--test-mode"]
-        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let stateRoot = try dependencies.messagesAutomationStateRoot()
         let preview = try captureCommand { try ReplySend.parse(args + ["--dry-run"]).run(dependencies: dependencies) }
         #expect(preview.exitCode == nil && !checked.value)
         let result = try captureCommand { try ReplySend.parse(args).run(dependencies: dependencies) }
@@ -4893,7 +4911,7 @@ struct MessagesCommandDependencyTests {
             return .timedOut
         }
         dependencies.requireReplyFileBuild = { throw MessagesReplyComposerAXError.replyAttachmentChooserBuildUnverified }
-        let stateRoot = dependencies.messagesAutomationStateRoot()
+        let stateRoot = try dependencies.messagesAutomationStateRoot()
         let result = try captureCommand {
             try ReplySend.parse(Self.rootPart + ["--file", file.path, "--test-mode"]).run(dependencies: dependencies)
         }
@@ -5371,8 +5389,32 @@ struct MessagesCommandDependencyTests {
             let resolved = try action.resolve()
             let context = WorkerObservedContext(deadline: action.deadline, isCancelled: { false })
             #expect(try action.preflight(resolved, context) == .requiresMutation)
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
-                try? insertReplyResultRow(path: replyDBPath, rowid: 1_000_000, guid: "sent-reply", text: "apple-cli-test reply", base: replyBase)
+            // Publish one complete receipt. A polling reader must never see a partial fixture.
+            let body = "apple-cli-test reply"
+            let archive = commandNativeArchive(body, [(commandNativePartKey, NSNumber(value: 0),
+                                                       NSRange(location: 0, length: body.utf16.count))])
+            let hex = archive.map { String(format: "%02x", $0) }.joined()
+            let failure = LockedBox<String?>(nil)
+            let writer = DispatchWorkItem {
+                do {
+                    try execReplySQL(path: replyDBPath, """
+                        PRAGMA busy_timeout = 2000;
+                        BEGIN IMMEDIATE;
+                        INSERT INTO message (ROWID,guid,text,is_from_me,handle_id,service,date,error,
+                                             thread_originator_guid,thread_originator_part,attributedBody)
+                        VALUES (1000000,'sent-reply','apple-cli-test reply',1,1,'iMessage',\(replyBase + 1_000_000),
+                                0,'reply-target','2',X'\(hex)');
+                        INSERT INTO chat_message_join VALUES (3,1000000);
+                        COMMIT;
+                        """)
+                } catch {
+                    failure.withLock { $0 = String(describing: error) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05, execute: writer)
+            defer {
+                #expect(writer.wait(timeout: .now() + 3) == .success)
+                #expect(failure.value == nil)
             }
             let response = WorkerResponse(schemaVersion: 1, operationID: operationID, nonce: operationID,
                                           category: .ack, detail: MessagesReplySendACKDetail.alreadyRestoredVerified)
