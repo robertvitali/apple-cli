@@ -239,8 +239,13 @@ controls may disappear separately or become disabled; remaining retained control
 mean completion is pending. Replacement, foreign or ambiguous controls, changed
 anchors, competing selection, unrelated drafts and unknown AX reads remain
 terminal, except for a missing parent on a retained editor control after
-confirmation. The native adapter treats a parent with no value or an unsupported
-parent attribute as missing. In either case, one fresh bounded scan must prove
+confirmation. If only the original field remains, its host group can also
+lose its parent while the editor closes. The field must still belong to that
+host. The scan must have found the group exactly once under the original panel,
+and its role, process, window and the field text must still match.
+Once detached, the host must stay absent through the final anchor check.
+The native adapter treats a parent with no value or an unsupported
+parent attribute as missing. In each case, one fresh bounded scan must prove
 all retained controls absent, with unchanged anchors and no editor or draft. A still-present parentless control
 or a thrown AX error remains terminal. An observed contradictory role on a retained
 control remains terminal even if that control subsequently disappears. This

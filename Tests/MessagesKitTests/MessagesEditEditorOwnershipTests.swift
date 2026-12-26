@@ -1561,6 +1561,177 @@ import Testing
         #expect(fx.cancel.writes == 0)
     }
 
+    @Test(arguments: ["panel", "window", "link", "absent"])
+    func detachedHostCannotHideInPreviewMembership(_ listing: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let diagnostic = MessagesEditDiagnostic()
+        let composer = EditOwnershipNode("AXTextField", owner: fx.window)
+        composer.id = "messageBodyField"
+        composer.links = [fx.transcript]
+        fx.window.attach(composer)
+        let link = EditOwnershipNode("AXLink", owner: fx.window)
+        let image = EditOwnershipNode("AXImage", owner: fx.window)
+        for node in [link, image] {
+            node.settable = false
+            node.actionNames = ["Name:Edit"]
+            node.isSelected = false
+        }
+        link.attach(image)
+        fx.target.attach(link)
+        var reads = 0
+        var injected = false
+        fx.confirm.onPerform = { _ in
+            fx.panel.nodes = [fx.transcript, fx.group]
+            fx.field.onChildren = {
+                guard diagnostic.stage == .completionScan else { return }
+                fx.field.onChildren = nil
+                fx.hideEditor()
+                fx.group.parentNode = nil
+                fx.group.nodes = []
+                composer.onChildren = {
+                    guard diagnostic.stage == .completionAnchor,
+                          diagnostic.completionEvidence?.wire == "1|n|0|i10r00" else { return }
+                    reads += 1
+                    // Inject only during the last linked walk of the final anchor.
+                    guard reads == 6, listing != "absent" else { return }
+                    let owner = listing == "window" ? fx.window : (listing == "link" ? link : fx.panel)
+                    owner.onRead = { attribute in
+                        guard attribute == "children" else { return }
+                        owner.onRead = nil
+                        injected = true
+                        owner.attach(fx.group)
+                        owner.onChildren = {
+                            owner.onChildren = nil
+                            owner.nodes.removeAll { $0 === fx.group }
+                            fx.group.parentNode = nil
+                        }
+                    }
+                }
+            }
+        }
+        var pauses = 0
+        var action = try fx.action
+        action.pause = { _ in pauses += 1 }
+        let perform = {
+            try action.perform(route: fx.route, expectedText: "original", replacement: "replacement",
+                deadline: .millisecondsFromNow(5000), validateTarget: {}, diagnostic: diagnostic)
+        }
+        if listing == "absent" {
+            try perform()
+            #expect(diagnostic.completionEvidence?.wire == "1|r|0|i10r00")
+        } else {
+            #expect(throws: MessagesAXNavigationError.targetDrift, performing: perform)
+            #expect(injected && diagnostic.completionEvidence?.wire == "1|n|0|i10r00")
+        }
+        #expect(reads == 6)
+        #expect(pauses == 0)
+        #expect(fx.target.writes == 1 && fx.field.writes == 1)
+        #expect(fx.confirm.writes == 1 && fx.cancel.writes == 0)
+    }
+
+    @Test(arguments: ["closed", "bad-parent", "host-role", "field-role",
+                      "host-process", "host-window", "wrong-text", "partial", "read-error", "sibling", "draft",
+                      "misplaced-host", "rescan-role", "rescan-parent", "late-role", "anchor-role"])
+    func detachedFieldHostRequiresFreshCompleteDisappearance(_ transition: String) throws {
+        let fx = EditOwnershipFixture()
+        fx.prepareAction()
+        let diagnostic = MessagesEditDiagnostic()
+        var detachments = 0
+        var rescanReads = 0
+        fx.confirm.onPerform = { _ in
+            fx.panel.nodes = [fx.transcript, fx.group]
+            if transition == "misplaced-host" {
+                fx.panel.nodes = [fx.transcript]
+                // Wrong physical listing despite a correct parent attribute.
+                fx.window.nodes.append(fx.group)
+            }
+            if transition == "sibling" { fx.panel.nodes.append(fx.cancel) }
+            fx.confirm.parentNode = nil
+            if transition != "sibling" { fx.cancel.parentNode = nil }
+            fx.field.onChildren = {
+                guard diagnostic.stage == .completionScan else { return }
+                fx.field.onChildren = nil
+                detachments += 1
+                fx.hideEditor()
+                fx.window.nodes.removeAll { $0 === fx.group }
+                fx.group.parentNode = nil
+                switch transition {
+                case "bad-parent": fx.group.parentNode = fx.target
+                case "host-role": fx.group.roleName = "AXButton"
+                case "field-role": fx.field.roleName = "AXTextArea"
+                case "host-process": fx.group.pid = 999
+                case "host-window": fx.group.owner = fx.root
+                case "draft":
+                    let draft = EditOwnershipNode("AXTextField", text: "new draft", owner: fx.window)
+                    draft.id = "messageBodyField"
+                    fx.panel.attach(draft)
+                case "wrong-text": fx.field.text = "unexpected replacement"
+                case "rescan-role", "rescan-parent", "late-role", "anchor-role":
+                    let stage: MessagesEditDiagnostic.Stage = switch transition {
+                    case "anchor-role": .completionAnchor
+                    case "late-role": .completionInactive
+                    default: .completionRescan
+                    }
+                    fx.window.onRead = { attribute in
+                        guard diagnostic.stage == stage, attribute == "children" else { return }
+                        fx.window.onRead = nil
+                        rescanReads += 1
+                        fx.group.nodes = []
+                        if transition == "rescan-parent" {
+                            fx.window.attach(fx.group)
+                        } else {
+                            fx.group.roleName = "AXButton"
+                            fx.panel.attach(fx.group)
+                        }
+                    }
+                case "partial", "read-error":
+                    fx.window.onRead = { attribute in
+                        guard diagnostic.stage == .completionRescan, attribute == "predicate" else { return }
+                        fx.window.onRead = nil
+                        rescanReads += 1
+                        if transition == "read-error" { throw MessagesAXNavigationError.axFailure }
+                        fx.panel.attach(fx.group)
+                    }
+                default: break
+                }
+            }
+        }
+        var pauses = 0
+        var checks = 0
+        var action = try fx.action
+        action.pause = { _ in pauses += 1 }
+        let perform = {
+            try action.perform(route: fx.route, expectedText: "original", replacement: "replacement",
+                deadline: .millisecondsFromNow(5000), validateTarget: { checks += 1 }, diagnostic: diagnostic)
+        }
+        switch transition {
+        case "closed":
+            try perform()
+            #expect(diagnostic.completionEvidence?.wire == "1|r|0|i10r00")
+        case "sibling", "draft", "rescan-role", "rescan-parent", "anchor-role", "late-role":
+            #expect(throws: MessagesAXNavigationError.targetDrift, performing: perform)
+            #expect(diagnostic.completionEvidence?.wire.hasPrefix("1|n|0|") == true)
+        case "partial":
+            #expect(throws: MessagesAXNavigationError.targetDrift, performing: perform)
+            #expect(diagnostic.completionEvidence?.wire == "1|n|0|i10r10")
+        case "read-error":
+            #expect(throws: MessagesAXNavigationError.axFailure, performing: perform)
+            #expect(diagnostic.stage == .completionRescanPredicate)
+            #expect(diagnostic.completionEvidence?.wire == "1|n|0|i10")
+        default:
+            #expect(throws: MessagesAXNavigationError.targetDrift, performing: perform)
+            #expect(diagnostic.completionEvidence?.wire == "1|n|0|i10")
+        }
+        #expect(detachments == 1)
+        let injected = ["partial", "read-error", "rescan-role", "rescan-parent", "anchor-role", "late-role"]
+        #expect(rescanReads == (injected.contains(transition) ? 1 : 0))
+        #expect(fx.field.parentNode === fx.group)
+        #expect(checks == 3 && pauses == 0)
+        #expect(fx.target.writes == 1 && fx.field.writes == 1)
+        #expect(fx.confirm.writes == 1 && fx.cancel.writes == 0 && fx.group.writes == 0)
+    }
+
     @Test(arguments: ["closed", "orphan", "partial", "foreign", "draft", "anchor", "read-error", "cancelled", "deadline"])
     func missingParentRequiresFreshCompleteDisappearance(_ transition: String) throws {
         let fx = EditOwnershipFixture()

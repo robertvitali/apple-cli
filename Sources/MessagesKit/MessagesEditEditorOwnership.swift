@@ -20,6 +20,11 @@ struct MessagesEditEditorOwnership {
         let confirm: any MessagesAXElement
         let cancel: any MessagesAXElement
     }
+
+    // A completion observation owns its copy of this guard. Auxiliary
+    // preview reads also list children outside the navigator's traversal.
+    private var detachedHost: (any MessagesAXElement)?
+
     /// A fresh parent chain must agree with any preview already classified
     /// by this editor ownership check, including its initial predicate pass.
     private final class PreviewEvidence {
@@ -39,6 +44,7 @@ struct MessagesEditEditorOwnership {
             var ancestry: [(child: any MessagesAXElement, parent: any MessagesAXElement)] = []
 
             func recheck(transcript: (any MessagesAXElement)?, window: any MessagesAXElement,
+                         excluding detachedHost: (any MessagesAXElement)?,
                          limit: Int, deadline: WorkerDeadline) throws {
                 guard let transcript, ancestry.first?.child.sameIdentity(as: transcript) == true,
                       ancestry.last?.parent.sameIdentity(as: window) == true else {
@@ -50,6 +56,7 @@ struct MessagesEditEditorOwnership {
                         throw MessagesAXNavigationError.targetDrift
                     }
                     let children = try parent.children(limit: limit, deadline: deadline)
+                    try MessagesEditEditorOwnership.checkListing(children, excluding: detachedHost, deadline: deadline)
                     guard children.count <= limit, children.filter({ $0.sameIdentity(as: child) }).count == 1 else {
                         throw MessagesAXNavigationError.targetDrift
                     }
@@ -150,7 +157,8 @@ struct MessagesEditEditorOwnership {
                                  window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
                                  after token: Token?, deadline: WorkerDeadline) throws -> Bool {
         if let token, node.sameIdentity(as: token.field) || node.sameIdentity(as: token.confirm)
-            || node.sameIdentity(as: token.cancel) { return true }
+            || node.sameIdentity(as: token.cancel)
+            || detachedHost?.sameIdentity(as: node) == true { return true }
         if let title = try node.axDescription(deadline: deadline),
            title.utf8.elementsEqual(confirmTitle.utf8) || (token != nil && title.utf8.elementsEqual(cancelTitle.utf8)) {
             return true
@@ -359,6 +367,16 @@ struct MessagesEditEditorOwnership {
 
     // Messages exposes a read-only excerpt and thumbnail beneath the link
     // in a transcript bubble. A link from the composer alone proves nothing.
+    private static func checkListing(_ children: [any MessagesAXElement],
+                                     excluding detachedHost: (any MessagesAXElement)?,
+                                     deadline: WorkerDeadline) throws {
+        guard let detachedHost else { return }
+        for child in children {
+            try checkMessagesAXDeadline(deadline)
+            if child.sameIdentity(as: detachedHost) { throw MessagesAXNavigationError.targetDrift }
+        }
+    }
+
     private func isLinkPreview(_ item: any MessagesAXElement, role: String, identifier: String?,
                                window: any MessagesAXElement, transcript: (any MessagesAXElement)?,
                                recordedLink: (any MessagesAXElement)? = nil,
@@ -383,6 +401,7 @@ struct MessagesEditEditorOwnership {
         }
         for (child, owner) in [(item, link), (link, bubble), (bubble, transcript)] {
             let children = try owner.children(limit: navigator.maxChildren, deadline: deadline)
+            try Self.checkListing(children, excluding: detachedHost, deadline: deadline)
             guard children.count <= navigator.maxChildren,
                   children.filter({ $0.sameIdentity(as: child) }).count == 1 else { return false }
         }
@@ -503,7 +522,7 @@ struct MessagesEditEditorOwnership {
             return attachment(role, identifier)
         }
         if usedPreview {
-            try scan.recheck(transcript: transcript, window: window,
+            try scan.recheck(transcript: transcript, window: window, excluding: detachedHost,
                              limit: navigator.maxChildren, deadline: deadline)
         }
         return !matches.isEmpty
@@ -745,7 +764,18 @@ struct MessagesEditEditorOwnership {
     /// repeat a mutation. Unknown reads and contradictory identities still fail.
     func requireCompleted(_ token: Token, route: MessagesAXRoute, expectedText: String,
                           deadline: WorkerDeadline, diagnostic: MessagesEditDiagnostic? = nil) throws {
+        // This copy carries the stricter absence requirement only for this
+        // observation. A detached host must never reappear during closure.
+        var closing = self
         let inspectPending: MessagesAXNavigator.InspectNode = { node, role, identifier in
+            if node.sameIdentity(as: token.host) {
+                guard closing.detachedHost == nil, role == "AXGroup" else {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+                if let owner = try node.parent(deadline: deadline), !owner.sameIdentity(as: token.anchor.panel) {
+                    throw MessagesAXNavigationError.targetDrift
+                }
+            }
             if let failure = self.retainedRoleFailure(node, role: role, token: token) {
                 if failure == .completionFieldRoleChanged {
                     diagnostic?.recordChangedField(role: role, identifier: identifier)
@@ -753,13 +783,13 @@ struct MessagesEditEditorOwnership {
                 diagnostic?.record(failure)
                 throw MessagesAXNavigationError.targetDrift
             }
-            try self.inspectPendingControl(node, role: role, identifier: identifier, route: route, token: token, deadline: deadline)
+            try closing.inspectPendingControl(node, role: role, identifier: identifier, route: route, token: token, deadline: deadline)
         }
         diagnostic?.record(.completionAnchor)
         try validateAnchor(token.anchor, route: route, pendingInspection: inspectPending, deadline: deadline)
         diagnostic?.record(.completionScan)
-        let (controls, listedRetained) = try completionControls(token, route: route, deadline: deadline,
-                                                                diagnostic: diagnostic)
+        let (controls, listedRetained, host) = try completionControls(
+            token, route: route, deadline: deadline, diagnostic: diagnostic)
         func trace(_ values: [any MessagesAXElement], rescan: Bool) {
             guard let diagnostic else { return }
             var mask: UInt8 = 0
@@ -816,10 +846,23 @@ struct MessagesEditEditorOwnership {
                     let identifier = try node.identifier(deadline: deadline)
                     guard identifier != "messageBodyField", identifier != "CKBalloonTextView",
                           try node.role(deadline: deadline) == "AXTextField",
-                          parent.sameIdentity(as: token.host),
-                          let hostParent = try token.host.parent(deadline: deadline),
-                          hostParent.sameIdentity(as: token.anchor.panel),
-                          try token.host.role(deadline: deadline) == "AXGroup",
+                          parent.sameIdentity(as: token.host) else {
+                        throw MessagesAXNavigationError.targetDrift
+                    }
+                    if let hostParent = try token.host.parent(deadline: deadline) {
+                        guard hostParent.sameIdentity(as: token.anchor.panel) else {
+                            throw MessagesAXNavigationError.targetDrift
+                        }
+                    } else {
+                        // The last field can still point to a host that just detached.
+                        // Only the original panel's listing permits the single rescan.
+                        guard controls.count == 1, host == .anchored else {
+                            throw MessagesAXNavigationError.targetDrift
+                        }
+                        closing.detachedHost = token.host
+                        detachedControl = true
+                    }
+                    guard try token.host.role(deadline: deadline) == "AXGroup",
                           try token.host.processIdentifier(deadline: deadline) == route.process.identity.pid,
                           let hostWindow = try token.host.window(deadline: deadline),
                           hostWindow.sameIdentity(as: route.window) else {
@@ -841,23 +884,23 @@ struct MessagesEditEditorOwnership {
                 }
             }
             diagnostic?.record(.completionAnchor)
-            try validateAnchor(token.anchor, route: route, pendingInspection: inspectPending, deadline: deadline)
+            try closing.validateAnchor(token.anchor, route: route, pendingInspection: inspectPending, deadline: deadline)
             guard detachedControl else {
                 diagnostic?.record(.completionWait)
                 throw MessagesEditObservationReadiness.notReady
             }
             diagnostic?.record(.completionRescan)
-            let rescanned = try completionControls(token, route: route, deadline: deadline, diagnostic: diagnostic, rescan: true).controls
-            trace(rescanned, rescan: true)
-            guard rescanned.isEmpty else {
+            let rescanned = try closing.completionControls(token, route: route, deadline: deadline, diagnostic: diagnostic, rescan: true)
+            trace(rescanned.controls, rescan: true)
+            guard rescanned.controls.isEmpty, closing.detachedHost == nil || rescanned.host == .absent else {
                 throw MessagesAXNavigationError.targetDrift
             }
             completionPath = .rescannedAbsence
         }
         diagnostic?.record(.completionInactive)
-        try requireInactive(route: route, deadline: deadline, after: token)
+        try closing.requireInactive(route: route, deadline: deadline, after: token)
         diagnostic?.record(.completionAnchor)
-        try validateAnchor(token.anchor, route: route, after: token, deadline: deadline)
+        try closing.validateAnchor(token.anchor, route: route, after: token, deadline: deadline)
         diagnostic?.recordCompletion(completionPath)
     }
 
@@ -906,12 +949,20 @@ struct MessagesEditEditorOwnership {
         return nil
     }
 
+    private enum HostObservation { case absent, anchored, unverified }
+
     private func completionControls(_ token: Token, route: MessagesAXRoute,
                                     deadline: WorkerDeadline, diagnostic: MessagesEditDiagnostic? = nil,
                                     rescan: Bool = false) throws -> (controls: [any MessagesAXElement],
-                                                                     listed: [any MessagesAXElement]) {
+                                                                     listed: [any MessagesAXElement],
+                                                                     host: HostObservation) {
+        var sawHost = false
         var retainedRoleFailure: MessagesEditDiagnostic.Stage?
         let checkRole: MessagesAXNavigator.InspectNode = { node, role, identifier in
+            if node.sameIdentity(as: token.host) {
+                guard role == "AXGroup" else { throw MessagesAXNavigationError.targetDrift }
+                sawHost = true
+            }
             if let failure = self.retainedRoleFailure(node, role: role, token: token) {
                 if failure == .completionFieldRoleChanged {
                     diagnostic?.recordChangedField(role: role, identifier: identifier)
@@ -924,7 +975,13 @@ struct MessagesEditEditorOwnership {
         // composer reads. Keep those observations even if a later read detaches.
         var linkedRetained: [any MessagesAXElement] = []
         var listedRetained: [any MessagesAXElement] = []
+        var hostListings = 0
+        var listedByPanel = false
         var controls = try collectCheckingDraftAttachments(window: route.window, expectedTranscript: route.transcript, deadline: deadline, inspectEdge: { parent, child in
+            if child.sameIdentity(as: token.host) {
+                hostListings += 1
+                listedByPanel = parent.sameIdentity(as: token.anchor.panel)
+            }
             let expectedParent: (any MessagesAXElement)?
             if child.sameIdentity(as: token.field) { expectedParent = token.host }
             else if child.sameIdentity(as: token.confirm) || child.sameIdentity(as: token.cancel) {
@@ -984,6 +1041,12 @@ struct MessagesEditEditorOwnership {
         for node in linkedRetained where !controls.contains(where: { $0.sameIdentity(as: node) }) {
             controls.append(node)
         }
-        return (controls, listedRetained)
+        let host: HostObservation
+        if sawHost && hostListings == 1 && listedByPanel {
+            host = .anchored
+        } else {
+            host = sawHost || hostListings > 0 ? .unverified : .absent
+        }
+        return (controls, listedRetained, host)
     }
 }

@@ -735,6 +735,8 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `messages edit` rechecks closure when the last editor field’s container
+  detaches after confirmation. The CLI never repeats the edit.
 - `messages edit` recognizes read-only text and images in historical link
   previews. A draft, ambiguous ownership or a writable preview still blocks editing.
 - Use `messages edit --execute` to apply an eligible edit. Preview with
