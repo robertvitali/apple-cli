@@ -209,9 +209,20 @@ does not prove the selected UI conversation. Require strict stable
 process/window/transcript identity and a unique selected route before every side
 effect, except for the experimental editor phase defined below; when unavailable,
 fail closed. Forbid body/latest-message, same-contact,
-geometry-offset, focus-change and sleep-based targeting fallbacks. Evaluate a
-secondary Messages instance in isolated manual validation; never assume it
-preserves correctness or desktop state.
+geometry-offset, focus-change and sleep-based targeting fallbacks.
+
+Keep Messages automation limited to one canonical app instance. In one
+no-send test on a single Mac, a second instance launched without a request
+to activate it. Its window overlapped the original window and appeared in
+front of it at both observations. The original window's bounds matched
+the baseline during the test and after cleanup. The recorded foreground
+app also matched the baseline in those two comparisons. Brief changes
+between samples could have gone undetected.
+
+The CLI's process check refused the two-instance state. The test quit
+only the instance it launched and verified that the original remained.
+A second instance can obscure the desktop. This test did not exercise
+message routing or establish isolation across Spaces.
 
 Experimental editing requires the unique selected route before invoking Edit.
 Retain its enclosing direct message container, transcript and conversation panel
