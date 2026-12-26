@@ -9,10 +9,14 @@ enum MessagesUndoSendRevalidation {
                         _ current: MessagesUndoSendTargetSnapshot.Snapshot) -> Bool {
         let before = baseline.part.observation
         let after = current.part.observation
-        guard before.identity.matches(after.identity),
+        guard baseline.canVerifyBaseline, current.canVerifyBaseline,
+              before.identity.matches(after.identity),
+              before.hasExclusiveChatMembership, after.hasExclusiveChatMembership,
               before.isFromMe == after.isFromMe, before.isSent == after.isSent,
+              before.schedule == after.schedule,
               before.error == after.error, before.serviceUTF8 == after.serviceUTF8,
-              before.dateEdited == after.dateEdited, before.dateRetracted == after.dateRetracted,
+              let edited = before.baselineEditDate, after.baselineEditDate == edited,
+              before.balloonBundleUTF8 == after.balloonBundleUTF8, before.subjectUTF8 == after.subjectUTF8,
               before.textUTF8 == after.textUTF8, before.attributedBody == after.attributedBody,
               before.summaryInfo == after.summaryInfo,
               sameBytes(baseline.part.fullText, current.part.fullText),

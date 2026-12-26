@@ -55,7 +55,9 @@ enum MessagesNativeTargetLookup {
 
     // A text lookup can miss a second owner stored as a BLOB. Numeric storage
     // can share bytes only with a numeric spelling, e.g. "123" or "1.5".
-    static func guidOwnerQuery(for guid: String, in table: GUIDTable, parameter: Int = 1) -> String {
+    static func guidOwnerQuery(for guid: String, in table: GUIDTable, parameter: Int = 1,
+                               physicalRowID: Bool = false) -> String {
+        let key = physicalRowID ? "_rowid_" : "ROWID"
         let bind = "?\(parameter)"
         let blob = "?\(parameter + 1)"
         // The first BLOB uses the store's encoding, the second uses the CLI's UTF-8 bytes.
@@ -63,7 +65,7 @@ enum MessagesNativeTargetLookup {
         let exactBytes = "(CAST(guid AS BLOB) = CAST(\(bind) AS BLOB) OR guid = \(blob))"
         guard let number = Double(guid), !number.isNaN else {
             return """
-                SELECT ROWID AS rowid, typeof(guid) AS kind FROM \(table.rawValue)
+                SELECT \(key) AS rowid, typeof(guid) AS kind FROM \(table.rawValue)
                 WHERE \(exactKeys) AND \(exactBytes) LIMIT 2
                 """
         }
@@ -96,7 +98,7 @@ enum MessagesNativeTargetLookup {
         let candidateLimit = 32
         return """
             WITH candidates(id, guid) AS MATERIALIZED (
-                SELECT ROWID, guid FROM \(table.rawValue)
+                SELECT \(key), guid FROM \(table.rawValue)
                 WHERE \(exactKeys) OR \(numericKeys) LIMIT \(candidateLimit + 1)
             ), overflow AS (SELECT 1 FROM candidates LIMIT 1 OFFSET \(candidateLimit))
             SELECT NULL AS rowid, 'limit' AS kind FROM overflow
@@ -127,6 +129,17 @@ enum MessagesNativeTargetLookup {
     static func membershipPredicate(column: String, id: Int64) -> String {
         let range = membershipRange(column: column, id: id)
         return "\(range) AND (\(column) = CAST(?1 AS INTEGER) OR CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER))"
+    }
+
+    // BLOBs can hide exponential notation from both equality and the
+    // integer cast. Include those candidates so Undo Send rejects the edge.
+    static func undoSendMembership(column: String, id: Int64) -> String {
+        let range = membershipRange(column: column, id: id)
+        return """
+            \(range) AND (\(column) = CAST(?1 AS INTEGER)
+                OR CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER)
+                OR CAST(\(column) AS NUMERIC) = CAST(?1 AS INTEGER))
+            """
     }
 
     // Edit membership uses SQLite's integer cast for both sides of the

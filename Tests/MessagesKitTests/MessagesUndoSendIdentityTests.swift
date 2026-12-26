@@ -23,6 +23,77 @@ import Testing
         #expect(try !byID.matches(read(fx, chat: .rowid(1))))
     }
 
+
+    @Test(arguments: [false, true])
+    func indexedGUIDOwnersStayBoundedAsUnrelatedRowsAccumulate(byGUID: Bool) throws {
+        let fixture = try ChatFixture()
+        try fixture.exec("""
+            CREATE INDEX fixture_chat_guid ON chat(guid);
+            CREATE INDEX fixture_message_guid ON message(guid);
+            """)
+        let chat: ChatDB.ExactChatSelector = byGUID ? .guid("iMessage;-;+12125550100") : .rowid(3)
+        let message: ChatDB.ExactMessageSelector = byGUID ? .guid("g2") : .rowid(2)
+        func observe(limit: Int) throws -> (MessagesUndoSendIdentity.Snapshot, Int) {
+            var checks = 0
+            let value = try MessagesUndoSendIdentity.read(databasePath: fixture.path,
+                chat: chat, message: message, deadline: .millisecondsFromNow(5000),
+                isCancelled: {
+                    checks += 1
+                    return checks > limit
+                })
+            return (value, checks)
+        }
+        let (before, smallStoreChecks) = try observe(limit: 2000)
+        try fixture.exec("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32768)
+            INSERT INTO chat(guid) SELECT 'unrelated-chat-'||i FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32768)
+            INSERT INTO message(guid) SELECT 'unrelated-message-'||i FROM n;
+            ANALYZE;
+            """)
+        // The progress callback runs every 1,000 instructions. Allow plan and
+        // setup variation while catching a scan proportional to unrelated IDs.
+        let (after, _) = try observe(limit: smallStoreChecks + 50)
+        #expect(before.matches(after))
+
+        for (table, guid) in [("chat", "iMessage;-;+12125550100"), ("message", "g2")] {
+            try fixture.exec("INSERT INTO \(table)(guid) VALUES(CAST('\(guid)' AS BLOB))")
+            #expect(throws: MessagesUndoSendIdentity.Failure.invalidTarget) {
+                try observe(limit: smallStoreChecks + 50)
+            }
+            try fixture.exec("DELETE FROM \(table) WHERE typeof(guid)='blob'")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func numericChatOwnershipIsCheckedAgainstTheChatIndex(byGUID: Bool) throws {
+        let fx = try ChatFixture()
+        try fx.exec("""
+            ALTER TABLE chat RENAME TO original_chat;
+            CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid, style INTEGER);
+            INSERT INTO chat(ROWID,guid,style) SELECT ROWID,guid,style FROM original_chat;
+            UPDATE chat SET guid='123' WHERE ROWID=3;
+            CREATE INDEX test_chat_guid ON chat(guid);
+            INSERT INTO chat(guid) VALUES(123.5);
+            """)
+        let chat: ChatDB.ExactChatSelector = byGUID ? .guid("123") : .rowid(3)
+        #expect(try read(fx, chat: chat).chatRowid == 3)
+        try fx.exec("INSERT INTO chat(guid) VALUES(123)")
+        #expect(throws: MessagesUndoSendIdentity.Failure.invalidTarget) { try read(fx, chat: chat) }
+    }
+
+    @Test func refusesNumericallyMatchingTextChatAlongsideStoredMembership() throws {
+        let fx = try ChatFixture()
+        try fx.exec("""
+            ALTER TABLE chat_message_join RENAME TO original_members;
+            CREATE TABLE chat_message_join(chat_id BLOB, message_id BLOB);
+            INSERT INTO chat_message_join SELECT * FROM original_members;
+            """)
+        #expect(try read(fx).chatRowid == 3)
+        try fx.exec("INSERT INTO chat_message_join VALUES('.3e1',2)")
+        #expect(throws: MessagesUndoSendIdentity.Failure.invalidTarget) { try read(fx) }
+    }
+
     @Test func disappearingBodyDoesNotDiscardIdentity() throws {
         let fx = try ChatFixture()
         let before = try read(fx)

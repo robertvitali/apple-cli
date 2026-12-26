@@ -11,6 +11,9 @@ enum MessageSummaryPlist {
 
     enum Failure: Error, Equatable { case corrupt, unsupportedFormat, resourceLimit, requestLimit }
 
+    static let maxExpandedBytesPerDecode = 1_048_576
+    static let maxVisitsPerDecode = 16_384
+
     struct Budget {
         var remainingVisits = 65_536
         var remainingBytes = 4 * 1_024 * 1_024
@@ -47,7 +50,8 @@ enum MessageSummaryPlist {
         // this budget across summaries, including unsuccessful attempts.
         mutating func charge(visits count: Int = 0, bytes byteCount: Int = 0,
                              budget: inout Budget) throws {
-            guard count <= 16_384 - visits, byteCount <= 1_048_576 - expandedBytes else {
+            guard count <= MessageSummaryPlist.maxVisitsPerDecode - visits,
+                  byteCount <= MessageSummaryPlist.maxExpandedBytesPerDecode - expandedBytes else {
                 throw Failure.resourceLimit
             }
             guard count <= budget.remainingVisits, byteCount <= budget.remainingBytes else {

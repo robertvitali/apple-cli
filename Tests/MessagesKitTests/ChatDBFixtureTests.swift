@@ -64,7 +64,8 @@ final class ChatFixture {
             CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
             CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
                 is_from_me INTEGER, handle_id INTEGER, cache_roomnames TEXT, service TEXT,
-                cache_has_attachments INTEGER, date INTEGER, error INTEGER);
+                cache_has_attachments INTEGER, date INTEGER, error INTEGER,
+                subject TEXT, balloon_bundle_id TEXT, schedule_type INTEGER DEFAULT 0, schedule_state INTEGER DEFAULT 0);
             CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT,
                 mime_type TEXT, uti TEXT, transfer_name TEXT, total_bytes INTEGER\(optionalAttachmentColumns));
             CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);

@@ -13,14 +13,15 @@ import Testing
         .init(identity: .init(chatRowid: 3, chatGUID: "synthetic-chat", chatStyle: 45,
             messageRowid: 2, messageGUID: "synthetic-message", sentDateRaw: sent,
             participantHandles: ["alice@example.com"]),
-            isFromMe: fromMe, isSent: sentFlag, error: error,
-            dateEdited: .null, dateRetracted: .null, serviceUTF8: service,
-            textUTF8: .null, attributedBody: .null, summaryInfo: .null)
+            hasExclusiveChatMembership: true, isFromMe: fromMe, isSent: sentFlag, schedule: .init(type: .value(0), state: .value(0)),
+            error: error,
+            dateEdited: .null, dateRetracted: .null, serviceUTF8: service, balloonBundleUTF8: .null,
+            subjectUTF8: .null, textUTF8: .null, attributedBody: .null, summaryInfo: .null)
     }
 
     @Test func satisfiedDoesNotClaimPartOrRetractionQualification() {
         // All body and retraction fields remain unavailable. This predicate
-        // checks ownership, transport and time only, never execution eligibility.
+        // checks ownership, transport, scheduling and time, never execution eligibility.
         #expect(MessagesUndoSendPreconditions.assess(snapshot(),
             now: Date(timeIntervalSinceReferenceDate: 800_000_010)) == .satisfied)
     }

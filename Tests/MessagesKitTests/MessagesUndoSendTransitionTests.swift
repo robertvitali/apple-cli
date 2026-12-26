@@ -23,6 +23,7 @@ import Testing
                              text: MessagesUndoSendObservation.Field<Data> = .null,
                              summaryOverride: MessagesUndoSendObservation.Field<Data>? = nil,
                              guid: String = "synthetic-message", isSent: MessagesUndoSendObservation.Field<Int64> = .value(1),
+                             provider: MessagesUndoSendObservation.Field<Data>? = .null,
                              link: String? = nil,
                              bodyOverride: MessagesUndoSendObservation.Field<Data>? = nil) throws -> MessagesUndoSendObservation.Snapshot {
         let metadata: MessagesUndoSendObservation.Field<Data>
@@ -31,8 +32,9 @@ import Testing
         else { metadata = .null }
         return .init(identity: .init(chatRowid: 3, chatGUID: "synthetic-chat", chatStyle: 45,
             messageRowid: 2, messageGUID: guid, sentDateRaw: sent, participantHandles: ["alice@example.com"]),
-            isFromMe: .value(1), isSent: isSent, error: .value(0), dateEdited: .value(edited),
-            dateRetracted: .value(retracted), serviceUTF8: .value(Data("iMessage".utf8)), textUTF8: text,
+            hasExclusiveChatMembership: true, isFromMe: .value(1), isSent: isSent, schedule: .init(type: .value(0), state: .value(0)),
+            error: .value(0), dateEdited: .value(edited),
+            dateRetracted: .value(retracted), serviceUTF8: .value(Data("iMessage".utf8)), balloonBundleUTF8: provider, subjectUTF8: .null, textUTF8: text,
             attributedBody: bodyOverride ?? (body.map { .value(archive($0, runs, link: link)) } ?? .null), summaryInfo: metadata)
     }
 
@@ -40,7 +42,7 @@ import Testing
                         members: [MessagesAttachmentRetrievalState.Identity] = []) throws -> MessagesUndoSendTargetSnapshot.Snapshot {
         let part = try MessagesUndoSendPart.resolve(observation, partIndex: selected, deadline: .millisecondsFromNow(5000))
         let attachment = try MessagesUndoSendAttachmentBinding.bind(nativeParts: part.nativeParts, selectedIndex: selected, members: members)
-        return .init(part: part, attachments: members, selectedAttachment: attachment)
+        return .init(part: part, attachments: members, selectedAttachment: attachment, canVerifyBaseline: true)
     }
 
     private func assess(_ before: MessagesUndoSendTargetSnapshot.Snapshot,
@@ -58,6 +60,24 @@ import Testing
         for summary: [String: Any]? in [[:], nil] {
             let pre = try target(observation("A", runs: [(0, 1, 0, nil)], summary: summary))
             #expect(try assess(pre, observation(nil, summary: terminal, edited: sent + 1)) == .verified)
+        }
+    }
+
+    @Test func verifiesOnlyUnchangedQualifiedBalloonProvider() throws {
+        typealias Provider = MessagesUndoSendObservation.Field<Data>
+        let allowed = Provider.value(Data("com.apple.messages.Polls".utf8))
+        let otherAllowed = Provider.value(Data("com.apple.messages.URLBalloonProvider".utf8))
+        let unsupported = Provider.value(Data("other-provider".utf8))
+        let cases: [(Provider?, Provider?, Bool)] = [
+            (.null, .null, true), (allowed, allowed, true),
+            (allowed, otherAllowed, false), (.null, .value(Data()), false),
+            (allowed, .wrongType, false), (allowed, nil, false),
+            (unsupported, unsupported, false), (nil, nil, false), (.wrongType, .wrongType, false)
+        ]
+        for (initial, final, shouldVerify) in cases {
+            let pre = try target(observation("A", runs: [(0, 1, 0, nil)], provider: initial))
+            let post = try observation(nil, summary: terminal, edited: sent + 1, provider: final)
+            #expect(try assess(pre, post) == (shouldVerify ? .verified : .unverified(.storage)))
         }
     }
 

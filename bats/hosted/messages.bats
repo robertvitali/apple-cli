@@ -28,6 +28,16 @@ setup() {
   echo "$output" | grep -q '"tool" : "messages"'
 }
 
+@test "undo-send documents inspection and refuses execution" {
+  run "$BIN" messages undo-send --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--part-index"* ]] || return 1
+  [[ "$output" == *"--dry-run"* ]] || return 1
+  run "$BIN" messages undo-send --execute
+  [ "$status" -eq 64 ]
+  [[ "$output" == *"Undo Send execution is unavailable"* ]] || return 1
+}
+
 # --- exit-code matrix (no TCC) ---
 
 @test "empty search term → validation error (exit 64)" {

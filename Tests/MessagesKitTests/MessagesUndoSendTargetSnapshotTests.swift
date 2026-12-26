@@ -37,6 +37,15 @@ import Testing
             partIndex: index, deadline: .millisecondsFromNow(5000), now: { now })
     }
 
+    @Test func revalidationRequiresStableStoredAccount() throws {
+        let fx = try fixture()
+        try fx.exec("ALTER TABLE message ADD account TEXT; UPDATE message SET account='first' WHERE ROWID=60")
+        let before = try read(fx)
+        #expect(try MessagesUndoSendRevalidation.matches(before, read(fx)))
+        try fx.exec("UPDATE message SET account='second' WHERE ROWID=60")
+        #expect(try !MessagesUndoSendRevalidation.matches(before, read(fx)))
+    }
+
     @Test func bindsSelectedAttachmentAndRetainsWholeMembership() throws {
         let fx = try fixture()
         let selected = try read(fx)
@@ -64,6 +73,31 @@ import Testing
         #expect(throws: (any Error).self) { try read(fx) }
     }
 
+    @Test(arguments: ["'invalid.example.plugin'", "'host:com.apple.messages.Polls'",
+                      "'a:b:c:com.apple.messages.Polls'", "'COM.APPLE.MESSAGES.POLLS'",
+                      "CAST(x'ff' AS TEXT)", "x'00'"])
+    func refusesUnqualifiedBalloonProvider(_ sqlValue: String) throws {
+        let fx = try fixture()
+        try fx.exec("UPDATE message SET balloon_bundle_id=\(sqlValue) WHERE ROWID=60")
+        #expect(throws: MessagesUndoSendTargetSnapshot.Failure.ineligible) { try read(fx, index: 0) }
+    }
+
+    @Test func missingBalloonColumnCannotEstablishEligibility() throws {
+        let fx = try fixture()
+        try fx.exec("ALTER TABLE message RENAME COLUMN balloon_bundle_id TO unavailable")
+        #expect(throws: (any Error).self) { try read(fx) }
+    }
+
+    @Test func changingBetweenAllowedProvidersInvalidatesThePreview() throws {
+        let fx = try fixture()
+        try fx.exec("UPDATE message SET balloon_bundle_id='com.apple.messages.Polls' WHERE ROWID=60")
+        let before = try read(fx, index: 1)
+        #expect(try MessagesUndoSendRevalidation.matches(before, read(fx, index: 1)))
+        try fx.exec("UPDATE message SET balloon_bundle_id='host:team:com.apple.messages.Polls' WHERE ROWID=60")
+        let after = try read(fx, index: 1)
+        #expect(!MessagesUndoSendRevalidation.matches(before, after))
+    }
+
     @Test func malformedUnselectedMembershipStillRefuses() throws {
         let fx = try fixture()
         try fx.exec("INSERT INTO message_attachment_join VALUES(60,999)")
@@ -88,6 +122,45 @@ import Testing
         let fresh = try read(fx)
         #expect(fresh.part.selectedPart.attachmentGUID == "changed-guid")
         #expect(fresh.selectedAttachment?.guid == Data("changed-guid".utf8))
+    }
+
+    @Test(arguments: [0, 1])
+    func rejectsRetractionMarkerForAnyStillLivePart(_ retracted: Int) throws {
+        let fx = try fixture()
+        let metadata = try PropertyListSerialization.data(
+            fromPropertyList: ["rp": [retracted]], format: .binary, options: 0)
+        let hex = metadata.map { String(format: "%02x", $0) }.joined()
+        try fx.exec("UPDATE message SET message_summary_info=X'\(hex)' WHERE ROWID=60")
+        #expect(throws: (any Error).self) { try read(fx, index: 1) }
+    }
+
+    @Test func rejectsMalformedRetractionMetadataBeforeAction() throws {
+        let fx = try fixture()
+        let metadata = try PropertyListSerialization.data(
+            fromPropertyList: ["rp": [true]], format: .binary, options: 0)
+        let hex = metadata.map { String(format: "%02x", $0) }.joined()
+        try fx.exec("UPDATE message SET message_summary_info=X'\(hex)' WHERE ROWID=60")
+        #expect(throws: (any Error).self) { try read(fx) }
+    }
+
+    @Test func permitsPreviouslyRetractedAbsentPart() throws {
+        let fx = try fixture()
+        let remaining = NSMutableAttributedString(string: "\u{fffc}")
+        remaining.addAttribute(.init("__kIMMessagePartAttributeName"), value: NSNumber(value: 1),
+                               range: NSRange(location: 0, length: 1))
+        remaining.addAttribute(.init("__kIMFileTransferGUIDAttributeName"), value: "a10",
+                               range: NSRange(location: 0, length: 1))
+        let archive = NSArchiver.archivedData(withRootObject: remaining)
+        let metadata = try PropertyListSerialization.data(fromPropertyList:
+            ["rp": [0], "otr": ["0": ["lo": 0, "le": 5], "1": ["lo": 6, "le": 1]]] as [String: Any],
+            format: .binary, options: 0)
+        let bodyHex = archive.map { String(format: "%02x", $0) }.joined()
+        let metadataHex = metadata.map { String(format: "%02x", $0) }.joined()
+        try fx.exec("UPDATE message SET attributedBody=X'\(bodyHex)', message_summary_info=X'\(metadataHex)', date_edited=800000001000000000 WHERE ROWID=60")
+        let snapshot = try read(fx)
+        #expect(snapshot.part.selectedPart.index == 1)
+        #expect(snapshot.selectedAttachment?.rowid == 10)
+        #expect(snapshot.part.nativeParts.map(\.index) == [1])
     }
 
     @Test func cancellationPrecedesDatabaseOpen() throws {

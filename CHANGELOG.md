@@ -20,6 +20,8 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- `apple messages undo-send --dry-run` checks stored eligibility for one
+  message part. Execution is unavailable. The command never retracts a message.
 - `apple messages preview-creation` checks proposed DM and group recipients,
   resolves Contacts names and reports an existing DM only when unique.
   The command never sends a message or creates a conversation.

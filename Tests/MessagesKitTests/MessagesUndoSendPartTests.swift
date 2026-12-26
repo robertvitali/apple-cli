@@ -24,9 +24,10 @@ import Testing
         .init(identity: .init(chatRowid: 3, chatGUID: "synthetic-chat", chatStyle: 45,
             messageRowid: 2, messageGUID: "synthetic-message", sentDateRaw: 800_000_000_000_000_000,
             participantHandles: ["alice@example.com"]),
-            isFromMe: .value(1), isSent: .value(1), error: .value(0),
-            dateEdited: .value(0), dateRetracted: .value(0), serviceUTF8: .value(Data("iMessage".utf8)),
-            textUTF8: text, attributedBody: body, summaryInfo: .null)
+            hasExclusiveChatMembership: true, isFromMe: .value(1), isSent: .value(1), schedule: .init(type: .value(0), state: .value(0)),
+            error: .value(0),
+            dateEdited: .value(0), dateRetracted: .value(0), serviceUTF8: .value(Data("iMessage".utf8)), balloonBundleUTF8: .null,
+            subjectUTF8: .null, textUTF8: text, attributedBody: body, summaryInfo: .null)
     }
 
     private func resolve(_ value: MessagesUndoSendObservation.Snapshot, index: Int = 0)

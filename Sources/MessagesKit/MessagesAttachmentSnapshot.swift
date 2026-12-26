@@ -14,7 +14,7 @@ enum MessagesAttachmentSnapshot {
         let transfer: ChatDB.NativeAttachmentTransfer
     }
 
-    static func read(in scope: SQLiteReadTransaction, messageRowid: Int64) throws -> [Item] {
+    static func read(in scope: SQLiteReadTransaction, messageRowid: Int64, forUndoSend: Bool = false) throws -> [Item] {
         guard messageRowid > 0 else { throw Failure.invalidTarget }
         let attachmentColumns = try storedColumns(in: scope, table: "attachment", required: ["guid"],
             optional: ["filename", "transfer_state"], unsupported: Failure.unsupportedSchema)
@@ -30,8 +30,15 @@ enum MessagesAttachmentSnapshot {
         // REALs truncate toward zero. TEXT and BLOB sort at or after empty
         // TEXT. At Int64.max that same sentinel covers saturating REALs.
         let numericCeiling = messageRowid == .max ? "''" : "(CAST(?1 AS INTEGER)+1)"
+        let predicate = forUndoSend
+            ? MessagesNativeTargetLookup.undoSendMembership(column: "maj.message_id", id: messageRowid)
+            : """
+                (maj.message_id BETWEEN CAST(?1 AS INTEGER) AND \(numericCeiling) OR maj.message_id>='')
+                AND (maj.message_id=CAST(?1 AS INTEGER) OR CAST(maj.message_id AS INTEGER)=CAST(?1 AS INTEGER))
+                """
+        let probe = forUndoSend ? "\(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding, " : ""
         let sql = """
-            SELECT typeof(maj.message_id) AS message_type,
+            SELECT \(probe)typeof(maj.message_id) AS message_type,
                    typeof(maj.attachment_id) AS edge_type,
                    CASE WHEN typeof(maj.attachment_id)='integer' THEN maj.attachment_id END AS edge_id,
                    a._rowid_ AS attachment_rowid,
@@ -41,8 +48,7 @@ enum MessagesAttachmentSnapshot {
                    \(NativeAttachmentTransferDecoder.projection(columns: attachmentColumns))
             FROM message_attachment_join AS maj
             LEFT JOIN attachment AS a ON typeof(maj.attachment_id)='integer' AND a._rowid_=maj.attachment_id
-            WHERE (maj.message_id BETWEEN CAST(?1 AS INTEGER) AND \(numericCeiling) OR maj.message_id>='')
-              AND (maj.message_id=CAST(?1 AS INTEGER) OR CAST(maj.message_id AS INTEGER)=CAST(?1 AS INTEGER))
+            WHERE \(predicate)
             LIMIT 1025
             """
         var items: [Item] = []
@@ -50,16 +56,18 @@ enum MessagesAttachmentSnapshot {
         var guids = Set<Data>()
         try scope.forEachRow(sql, [String(messageRowid)]) { row in
             guard items.count < MessagesAttachmentRetrievalState.maximumAttachments else { throw Failure.tooManyAttachments }
+            let encoding: MessagesNativeTargetLookup.StoredTextEncoding = forUndoSend
+                ? try .init(probe: row.values["text_encoding"]) : .utf8
             guard case .text("integer")? = row.values["message_type"],
                   case .text("integer")? = row.values["edge_type"],
                   case .integer(let edge)? = row.values["edge_id"],
                   case .integer(let rowid)? = row.values["attachment_rowid"], rowid == edge,
-                  let guid = try exactText(row.values["attachment_guid"]),
+                  let guid = try encoding.exactText(row.values["attachment_guid"]),
                   let identity = MessagesAttachmentRetrievalState.Identity(rowid: rowid, guid: guid)
             else { throw Failure.incompleteIdentity }
             guard rowids.insert(rowid).inserted, guids.insert(identity.guid).inserted else { throw Failure.duplicateIdentity }
             let path: String?
-            path = try exactText(row.values["filename"])
+            path = try encoding.exactText(row.values["filename"])
             items.append(Item(identity: identity, filename: path, transfer: NativeAttachmentTransferDecoder.decode(row)))
         }
         return items

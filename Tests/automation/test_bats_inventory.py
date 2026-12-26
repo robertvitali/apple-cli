@@ -28,7 +28,7 @@ EXPECTED_FILES = {
         "bats/hosted/calendar.bats": 20,
         "bats/hosted/contacts.bats": 50,
         "bats/hosted/mail.bats": 120,
-        "bats/hosted/messages.bats": 15,
+        "bats/hosted/messages.bats": 16,
         "bats/hosted/notes.bats": 41,
         "bats/hosted/reminders.bats": 38,
         "bats/hosted/smoke.bats": 26,
@@ -335,10 +335,10 @@ class BatsInventoryTests(unittest.TestCase):
         manifest = checker.load_manifest(MANIFEST_PATH)
 
         self.assertEqual(manifest["schema_version"], 1)
-        self.assertEqual(manifest["test_count"], 484)
+        self.assertEqual(manifest["test_count"], 485)
         self.assertEqual(
             {tier: manifest["tiers"][tier]["test_count"] for tier in ("hosted", "local")},
-            {"hosted": 315, "local": 169},
+            {"hosted": 316, "local": 169},
         )
         self.assertEqual(
             {

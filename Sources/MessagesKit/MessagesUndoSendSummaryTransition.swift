@@ -15,6 +15,60 @@ enum MessagesUndoSendSummaryTransition {
         let historyIndices: Set<Int>
     }
 
+    /// Throws for unreadable or contradictory markers. Returns false if the
+    /// summary lacks evidence needed to confirm this part after retraction.
+    static func canVerifyRetraction(_ part: MessagesUndoSendPart.Snapshot,
+                                  budget: inout NativeEditContextDecoder.Budget,
+                                  checkpoint: () throws -> Void) throws -> Bool {
+        let initial = budget
+        let summary = try parse(part.observation.summaryInfo, allowNull: true,
+                                budget: &budget, checkpoint: checkpoint)
+        try checkpoint()
+        let live = Set(part.nativeParts.map(\.index))
+        guard live.count == part.nativeParts.count,
+              live.contains(part.selectedPart.index),
+              live.isDisjoint(with: summary.retracted) else { throw Failure.invalid }
+        guard permitsBaseline(part, summary: summary, live: live) else { return false }
+        // Confirmation decodes the post-action plist twice. Reserve both hard
+        // decoder limits before charging baseline comparisons. A preserved edit
+        // history can repeat the baseline event and text decoding costs.
+        let postBytes = 2 * MessageSummaryPlist.maxExpandedBytesPerDecode
+        let postVisits = 2 * MessageSummaryPlist.maxVisitsPerDecode
+        guard budget.plist.remainingBytes >= postBytes, budget.plist.remainingVisits >= postVisits,
+              budget.remainingEvents >= initial.remainingEvents - budget.remainingEvents,
+              budget.remainingTextUTF16 >= initial.remainingTextUTF16 - budget.remainingTextUTF16 else { return false }
+        budget.plist.remainingBytes -= postBytes
+        budget.plist.remainingVisits -= postVisits
+        do {
+            let fields = Value.dictionary(summary.fields)
+            guard try MessagesUndoSendMetadataComparison.equal(fields, fields, budget: &budget.plist, checkpoint: checkpoint) else { return false }
+            // The verifier traverses retained history twice. Original coordinates
+            // absent in a pristine baseline are compared for the first time after retraction.
+            if let history = summary.fields["ec"],
+               try !MessagesUndoSendMetadataComparison.equal(history, history, budget: &budget.plist, checkpoint: checkpoint) { return false }
+            if summary.originals == nil {
+                guard let originals = try originalCoordinates(part.nativeParts, checkpoint: checkpoint) else { return false }
+                return try MessagesUndoSendMetadataComparison.equal(originals, originals, budget: &budget.plist, checkpoint: checkpoint)
+            }
+            return true
+        } catch MessageSummaryPlist.Failure.requestLimit, MessageSummaryPlist.Failure.resourceLimit {
+            return false
+        }
+    }
+
+    // Check every index and original-range condition that is decidable from
+    // the baseline alone, before accepting it for a retraction attempt.
+    private static func permitsBaseline(_ part: MessagesUndoSendPart.Snapshot,
+                                        summary: Parsed, live: Set<Int>) -> Bool {
+        let domain = live.union(summary.retracted)
+        guard summary.edited.isSubset(of: domain), summary.historyIndices.isSubset(of: domain) else { return false }
+        let pristine = part.observation.dateEdited == .value(0) && summary.edited.isEmpty &&
+            summary.retracted.isEmpty && summary.historyIndices.isEmpty &&
+            part.nativeParts.allSatisfy { $0.utf16Ranges.count == 1 }
+        guard let originals = summary.originals else { return pristine }
+        return valid(originals, domain: domain) && (!pristine || coherent(originals, parts: part.nativeParts))
+    }
+
     static func matches(before: MessagesUndoSendPart.Snapshot,
                         after: MessagesUndoSendObservation.Snapshot,
                         budget: inout NativeEditContextDecoder.Budget,
@@ -25,38 +79,25 @@ enum MessagesUndoSendSummaryTransition {
         let live = Set(before.nativeParts.map(\.index))
         let selected = before.selectedPart.index
         guard live.count == before.nativeParts.count, live.contains(selected),
-              live.isDisjoint(with: pre.retracted), !pre.retracted.contains(selected) else { return false }
+              live.isDisjoint(with: pre.retracted), permitsBaseline(before, summary: pre, live: live) else { return false }
         let domain = live.union(pre.retracted)
         let survivors = live.subtracting([selected])
         guard post.fields["rp"] != nil, post.retracted == pre.retracted.union([selected]),
               survivors.isDisjoint(with: post.retracted),
-              pre.edited.isSubset(of: domain), post.edited.isSubset(of: domain),
-              pre.historyIndices.isSubset(of: domain), post.historyIndices.isSubset(of: domain),
+              post.edited.isSubset(of: domain), post.historyIndices.isSubset(of: domain),
               pre.edited == post.edited,
               (pre.fields["ep"] == nil) == (post.fields["ep"] == nil) else { return false }
-        let pristine = before.observation.dateEdited == .value(0) && pre.edited.isEmpty &&
-            pre.retracted.isEmpty && pre.historyIndices.isEmpty &&
-            before.nativeParts.allSatisfy { $0.utf16Ranges.count == 1 }
         guard let postOriginals = post.originals,
               valid(postOriginals, domain: domain) else { return false }
-        if let preOriginals = pre.originals {
-            guard valid(preOriginals, domain: domain) else { return false }
-            if pristine, !coherent(preOriginals, parts: before.nativeParts) { return false }
+        if pre.originals != nil {
             guard let a = pre.fields["otr"], let b = post.fields["otr"],
                   try MessagesUndoSendMetadataComparison.equal(a, b, budget: &budget.plist, checkpoint: checkpoint) else {
                 return false
             }
         } else {
-            guard pristine else { return false }
-            var expected: [String: Value] = [:]
-            for part in before.nativeParts {
-                try checkpoint()
-                guard let range = part.utf16Ranges.first else { return false }
-                expected[String(part.index)] = .dictionary(["lo": .integer(Int64(range.location)),
-                                                            "le": .integer(Int64(range.length))])
-            }
-            guard let actual = post.fields["otr"],
-                  try MessagesUndoSendMetadataComparison.equal(.dictionary(expected), actual,
+            guard let expected = try originalCoordinates(before.nativeParts, checkpoint: checkpoint),
+                  let actual = post.fields["otr"],
+                  try MessagesUndoSendMetadataComparison.equal(expected, actual,
                     budget: &budget.plist, checkpoint: checkpoint) else { return false }
         }
         guard try historyMatches(pre.fields["ec"], post.fields["ec"], selected: selected,
@@ -66,6 +107,18 @@ enum MessagesUndoSendSummaryTransition {
         let newUnknown = post.fields.filter { !mutable.contains($0.key) }
         return try MessagesUndoSendMetadataComparison.equal(.dictionary(oldUnknown), .dictionary(newUnknown),
                                                               budget: &budget.plist, checkpoint: checkpoint)
+    }
+
+    private static func originalCoordinates(_ parts: [NativeMessageParts.NativePart],
+                                            checkpoint: () throws -> Void) throws -> Value? {
+        var expected: [String: Value] = [:]
+        for part in parts {
+            try checkpoint()
+            guard part.utf16Ranges.count == 1, let range = part.utf16Ranges.first else { return nil }
+            expected[String(part.index)] = .dictionary(["lo": .integer(Int64(range.location)),
+                                                        "le": .integer(Int64(range.length))])
+        }
+        return .dictionary(expected)
     }
 
     private static func parse(_ field: MessagesUndoSendObservation.Field<Data>, allowNull: Bool,

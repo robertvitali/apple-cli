@@ -31,7 +31,7 @@ enum MessagesUndoSendPostSnapshot {
         try checkMessagesAXDeadline(deadline)
         let observation = try MessagesUndoSendObservation.read(in: scope, chat: chat, message: message)
         let attachments = try MessagesAttachmentSnapshot.read(in: scope,
-            messageRowid: observation.identity.messageRowid).map(\.identity).sorted { $0.rowid < $1.rowid }
+            messageRowid: observation.identity.messageRowid, forUndoSend: true).map(\.identity).sorted { $0.rowid < $1.rowid }
         if isCancelled() { throw WorkerProtocolError.cancelled }
         try checkMessagesAXDeadline(deadline)
         return Snapshot(observation: observation, attachments: attachments)

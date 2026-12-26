@@ -524,6 +524,14 @@ support or live reliability.
    and persisted content/history verification.
 10. Undo Send is explicitly named and requires own-message and time/eligibility
     checks plus observed unsend state. It is never described as delete-for-me.
+    Only inspection is available. Use `apple messages undo-send --dry-run`
+    with a chat and message (each by GUID or ROWID) and the native
+    `--part-index` from `messages get`. A positive result reports
+    `stored_eligible: true`, `execution_available: false` and `executed: false`.
+    The command checks the stored message within a conservative two-minute
+    window. It cannot confirm that Messages offers Undo Send. Execution requires
+    an interface that keeps the exact conversation, message and part bound
+    through dispatch. A menu selection can change before Messages acts.
 11. Read/unread and mute/unmute verify final state. History reads do not drive AX
     or silently mark a conversation read.
 12. DM/group creation previews resolved recipients and initial content; upstream

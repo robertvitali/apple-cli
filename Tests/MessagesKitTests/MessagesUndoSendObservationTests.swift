@@ -4,8 +4,8 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesUndoSendObservationTests {
-    private func fixture() throws -> ChatFixture {
-        let fx = try ChatFixture()
+    private func fixture(_ encoding: ChatFixture.UTF16Encoding? = nil) throws -> ChatFixture {
+        let fx = try ChatFixture(utf16Encoding: encoding)
         try fx.exec("""
             ALTER TABLE message ADD COLUMN is_sent INTEGER;
             ALTER TABLE message ADD COLUMN date_edited INTEGER;
@@ -20,6 +20,33 @@ import Testing
     private func read(_ fx: ChatFixture) throws -> MessagesUndoSendObservation.Snapshot {
         try MessagesUndoSendObservation.read(databasePath: fx.path, chat: .rowid(3), message: .rowid(2),
                                               deadline: .millisecondsFromNow(5000))
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func observesExactIdentityAndTextInUTF16(_ encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try fixture(encoding)
+        try fx.exec("""
+            ALTER TABLE message ADD COLUMN account TEXT;
+            UPDATE chat SET guid='éChat💬', chat_identifier='é-route' WHERE ROWID=3;
+            UPDATE message SET guid='éMsg💬', text='message 💬', subject='é',
+                account='accté' WHERE ROWID=2;
+            """)
+        let observed = try read(fx)
+        #expect(observed.identity.chatGUID == "éChat💬")
+        #expect(observed.identity.chatIdentifier == .text(Data("é-route".utf8)))
+        #expect(observed.identity.account == .text(Data("accté".utf8)))
+        #expect(observed.serviceUTF8 == .value(Data("iMessage".utf8)))
+        #expect(observed.textUTF8 == .value(Data("message 💬".utf8)))
+        #expect(observed.subjectUTF8 == .value(Data("é".utf8)))
+        #expect(observed.summaryInfo == .value(Data([1, 2])))
+        let byGUID = try MessagesUndoSendObservation.read(databasePath: fx.path,
+            chat: .guid("éChat💬"), message: .guid("éMsg💬"), deadline: .millisecondsFromNow(5000))
+        #expect(observed.identity.matches(byGUID.identity))
+        #expect(observed.textUTF8 == byGUID.textUTF8)
+        // An isolated high surrogate cannot identify a valid message body.
+        let surrogate = encoding == .littleEndian ? "00D8" : "D800"
+        try fx.exec("UPDATE message SET text=CAST(X'\(surrogate)' AS TEXT) WHERE ROWID=2")
+        #expect(throws: (any Error).self) { try read(fx) }
     }
 
     @Test func recordsTypedStatusAndRawBytes() throws {

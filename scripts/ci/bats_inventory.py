@@ -129,7 +129,7 @@ TRUSTED_HOSTED_FILE_SHA256 = {
     "bats/hosted/calendar.bats": "f9959a2b94f5869d46d20c1be5500f4e244f1d0e5e3dd198f16f6e712ab11613",
     "bats/hosted/contacts.bats": "e9a4adf121fa3d78a7890aedbd1fe6a4d2737bd86efa91f96fde9880a0cec03b",
     "bats/hosted/mail.bats": "71946ea10b5d42d813a4b3665bf0113316b2fa65747e73f96ead3f511bf51e20",
-    "bats/hosted/messages.bats": "191512e66d2286d1c9c7767abd9f39474e0f1eda35eb1eef865ee41c4bcdc531",
+    "bats/hosted/messages.bats": "15fe64cf88466420b89f0f9b32ed5e5f1d474e2decb578ebaacf2106c84c2956",
     "bats/hosted/notes.bats": "d896abb29ece664f148f0abecfa951eb8bae47062e4ee9f6f81d446e2870cf62",
     "bats/hosted/reminders.bats": "e195ea49c1205b3fbe15d275a109f4591776093f3e743f21e36cb9c7682de3f4",
     "bats/hosted/smoke.bats": "31b1904e4aed2228876f052c1e7e74c8d1530fd24230b2812015159b35710edc",
