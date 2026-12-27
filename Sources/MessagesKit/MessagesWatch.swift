@@ -12,16 +12,17 @@ struct MessagesWatch: ParsableCommand {
     @OptionGroup(visibility: .hidden) var global: GlobalOptions
 
     func run() throws {
-        try run(storage: MessageEventWatchStorage.currentUser, output: STDOUT_FILENO)
+        try run(storage: MessageEventWatchStorage.currentUser, output: STDOUT_FILENO, memory: .init())
     }
 
-    func run(storage: () throws -> MessageEventWatchStorage, output: Int32) throws {
+    func run(storage: () throws -> MessageEventWatchStorage, output: Int32,
+             memory: MessageEventMemoryBudget) throws {
         do {
             try MessageEventWatchRuntime.emitWatchFailure(output: output) {
                 guard !global.text, !global.dryRun, !global.execute, !global.testMode else {
                     throw Bad.args
                 }
-                try MessageEventWatchRuntime.run(try options.request(), storage: storage(), output: output)
+                try MessageEventWatchRuntime.run(try options.request(), storage: storage(), output: output, memory: memory)
             }
         } catch let error as AppleError {
             // Stream errors already have a terminating record. The root honors ExitCode.

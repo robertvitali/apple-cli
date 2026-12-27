@@ -47,7 +47,7 @@ enum Capture {
   static func run(
     storage: MessageEventWatchStorage, stream: MessageEventStreamID,
     milliseconds ms: Int, lease: RecoveryLease, mode: MessageEventWatchLoop.CaptureMode,
-    memory: MessageEventMemoryBudget = .init(),
+    memory: MessageEventMemoryBudget,
     rollback: (Journal) throws -> Void = { try $0.exec("ROLLBACK") },
     onPageCacheWait: (() -> Void)? = nil
   ) throws -> String {

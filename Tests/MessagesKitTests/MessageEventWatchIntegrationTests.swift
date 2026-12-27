@@ -13,6 +13,12 @@ import Testing
 struct MessageEventWatchIntegrationTests {
   private let scratch = ScratchDirs("messages-watch-resume")
 
+  // The test host shares its lifetime peak with every other suite. Give each
+  // synthetic watch its own reading, right at the allowed production limit.
+  func fixtureBudget() -> MessageEventMemoryBudget {
+    MessageEventMemoryBudget(peak: { 512 << 20 })
+  }
+
   @Test func memoryBudgetChecksImmediatelyAndSamplesEvery256Checkpoints() throws {
     let cap = 512 << 20
     try MessageEventMemoryBudget(peak: { cap }).check()
@@ -71,7 +77,7 @@ struct MessageEventWatchIntegrationTests {
     let cap = 512 << 20
     var originalCursor: MessageEventCursor?
     try Start.run(storage: storage, filter: MessageEventFilter(conversations: nil),
-                  output: output.fileDescriptor, deadline: nil) { lease, cursor, _ in
+                  output: output.fileDescriptor, deadline: nil, memory: fixtureBudget()) { lease, cursor, _ in
       originalCursor = cursor
       let journal = try SQLiteReader(path: registry.journal(cursor.stream), directOpen: .walAware)
       func rows(_ sql: String) throws -> [[String: SQLiteReader.Row.Value]] {
@@ -155,7 +161,8 @@ struct MessageEventWatchIntegrationTests {
     }
     #expect(try output.offset() == length)
     let head = try Replay.deliver(registry: registry, cursor: cursor, mode: .replay,
-                                  output: output.fileDescriptor, milliseconds: 30000, lease: resumedLease)
+                                  output: output.fileDescriptor, milliseconds: 30000, lease: resumedLease,
+                                  memory: fixtureBudget())
     #expect(head == 1)
     let lines = try Data(contentsOf: frames).split(separator: 10)
     try #require(lines.count == 2)
@@ -195,6 +202,25 @@ struct MessageEventWatchIntegrationTests {
     try checkUpperCacheWait(releaseReader: false)
   }
 
+  @Test func commandRefusesExcessProcessMemoryBeforeProvisioning() throws {
+    let root = try scratch.directory()
+    let registry = try MessageEventWatchRegistry(parent: root.path, name: "streams")
+    let storage = try MessageEventWatchStorage(source: root.path + "/source.sqlite", registry: registry)
+    let url = root.appendingPathComponent("output.ndjson")
+    try Data().write(to: url)
+    let output = try FileHandle(forWritingTo: url)
+    defer { try? output.close() }
+    let command = try MessagesWatch.parse(["--duration", "3"])
+    let excess = MessageEventMemoryBudget(peak: { (512 << 20) + 1 })
+    #expect(throws: ExitCode(AppleExit.upstream)) {
+      try command.run(storage: { storage }, output: output.fileDescriptor, memory: excess)
+    }
+    let envelope = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    let error = try #require(envelope["error"] as? [String: Any])
+    #expect(error["message"] as? String == "processMemory")
+    #expect(!FileManager.default.fileExists(atPath: registry.path))
+  }
+
   @Test func sqliteDeadlineAfterStreamAssignmentKeepsTheStreamID() throws {
     let root = try scratch.directory()
     let physical = try #require(realpath(root.path, nil))
@@ -227,7 +253,7 @@ struct MessageEventWatchIntegrationTests {
     defer { try? output.close() }
     let command = try MessagesWatch.parse(["--conversation", "fixture-chat", "--duration", "3"])
     #expect(throws: ExitCode(AppleExit.upstream)) {
-      try command.run(storage: { storage }, output: output.fileDescriptor)
+      try command.run(storage: { storage }, output: output.fileDescriptor, memory: fixtureBudget())
     }
     #expect(injected)
     let frames = try Data(contentsOf: url).split(separator: 10)
@@ -274,7 +300,7 @@ struct MessageEventWatchIntegrationTests {
     defer { try? output.close() }
     var originalCursor: MessageEventCursor?
     try Start.run(storage: storage, filter: MessageEventFilter(conversations: nil),
-                  output: output.fileDescriptor, deadline: nil) { lease, cursor, _ in
+                  output: output.fileDescriptor, deadline: nil, memory: fixtureBudget()) { lease, cursor, _ in
       originalCursor = cursor
       let journal = try SQLiteReader(path: registry.journal(cursor.stream), directOpen: .walAware)
       func rows(_ sql: String) throws -> [[String: SQLiteReader.Row.Value]] {
@@ -293,7 +319,8 @@ struct MessageEventWatchIntegrationTests {
         try execute("UPDATE message SET text=printf('%.*c',4194305,'a') WHERE rowid=2")
       }
       func capture() throws -> String {
-        try Capture.run(storage: storage, stream: cursor.stream, milliseconds: 30000, lease: lease, mode: .poll)
+        try Capture.run(storage: storage, stream: cursor.stream, milliseconds: 30000, lease: lease,
+                        mode: .poll, memory: fixtureBudget())
       }
       try #require(try capture() == "valueLimit")
       #expect(try rows("SELECT generation,head,state_digest FROM meta") == meta)
@@ -313,7 +340,8 @@ struct MessageEventWatchIntegrationTests {
     let streamID = try #require(UUID(uuidString: cursor.stream.rawValue))
     let resumedLease = try RecoveryLease.acquire(root: registry.path, streamID: streamID)
     let head = try Replay.deliver(registry: registry, cursor: cursor, mode: .replay,
-                                  output: output.fileDescriptor, milliseconds: 30000, lease: resumedLease)
+                                  output: output.fileDescriptor, milliseconds: 30000, lease: resumedLease,
+                                  memory: fixtureBudget())
     #expect(head == 3)
     let lines = try Data(contentsOf: frames).split(separator: 10)
     try #require(lines.count == 4)
@@ -341,7 +369,7 @@ struct MessageEventWatchIntegrationTests {
     let command = try MessagesWatch.parse([])
     #expect(throws: ExitCode(AppleExit.upstream)) {
       try command.run(storage: { throw ExistingEventJournalLease.ProvisionFailure.full },
-                      output: output.fileDescriptor)
+                      output: output.fileDescriptor, memory: fixtureBudget())
     }
     let lines = try Data(contentsOf: url).split(separator: 10)
     try #require(lines.count == 1)
@@ -422,7 +450,7 @@ struct MessageEventWatchIntegrationTests {
       let output = try FileHandle(forWritingTo: destination)
       defer { try? output.close() }
       do {
-        try command.run(storage: { storage }, output: output.fileDescriptor)
+        try command.run(storage: { storage }, output: output.fileDescriptor, memory: fixtureBudget())
       } catch {
         let diagnostics = try Data(contentsOf: destination)
         Issue.record("Watch failed with \(String(decoding: diagnostics, as: UTF8.self))")
@@ -504,7 +532,7 @@ struct MessageEventWatchIntegrationTests {
     let failureOutput = try FileHandle(forWritingTo: failureURL)
     defer { try? failureOutput.close() }
     #expect(throws: ExitCode(AppleExit.upstream)) {
-      try resume.run(storage: { storage }, output: failureOutput.fileDescriptor)
+      try resume.run(storage: { storage }, output: failureOutput.fileDescriptor, memory: fixtureBudget())
     }
     let lines = try Data(contentsOf: failureURL).split(separator: 10)
     try #require(lines.count == 1)

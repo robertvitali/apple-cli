@@ -3,22 +3,23 @@ import Foundation
 
 enum MessageEventWatchRuntime {
   static func run(
-    _ request: MessageEventWatchOptions.Request, storage: MessageEventWatchStorage, output: Int32
+    _ request: MessageEventWatchOptions.Request, storage: MessageEventWatchStorage, output: Int32,
+    memory: MessageEventMemoryBudget
   ) throws {
     switch request.start {
     case .baseline(let filter):
-      try Start.run(storage: storage, filter: filter, output: output, deadline: request.deadline) {
+      try Start.run(storage: storage, filter: filter, output: output, deadline: request.deadline, memory: memory) {
         lease, cursor, cost in
         try Watch.follow(
           storage: storage, initial: cursor, lease: lease, interval: request.interval,
-          output: output, stop: request.deadline, resuming: false, baselineTime: cost)
+          output: output, stop: request.deadline, resuming: false, baselineTime: cost, memory: memory)
       }
     case .resume(let cursor):
       guard let id = UUID(uuidString: cursor.stream.rawValue) else { throw Bad.args }
       let lease = try RecoveryLease.acquire(root: storage.registry.path, streamID: id)
       try Watch.follow(
         storage: storage, initial: cursor, lease: lease, interval: request.interval,
-        output: output, stop: request.deadline, resuming: true)
+        output: output, stop: request.deadline, resuming: true, memory: memory)
     }
   }
 

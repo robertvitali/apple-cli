@@ -9,7 +9,8 @@ enum Watch {
   static func follow(
     storage: MessageEventWatchStorage, initial: MessageEventCursor, lease: RecoveryLease,
     interval: Duration,
-    output: Int32, stop: ContinuousClock.Instant?, resuming: Bool, baselineTime: Duration = .zero
+    output: Int32, stop: ContinuousClock.Instant?, resuming: Bool, baselineTime: Duration = .zero,
+    memory: MessageEventMemoryBudget
   ) throws {
     defer { withExtendedLifetime(lease) {} }
 
@@ -32,7 +33,7 @@ enum Watch {
           return try budget.run(duringObservation: true) { milliseconds in
             let status = try Capture.run(
               storage: storage, stream: initial.stream, milliseconds: milliseconds, lease: lease,
-              mode: mode)
+              mode: mode, memory: memory)
             if let limit = MessageEventCaptureLimit(rawValue: status) { throw limit }
             switch status {
             case "deadline":
@@ -55,7 +56,7 @@ enum Watch {
           return try budget.run(duringObservation: mode == .live) { milliseconds in
             try Replay.deliver(
               registry: storage.registry, cursor: cursor, mode: mode, output: output,
-              milliseconds: milliseconds, lease: lease, onValidated: onValidated)
+              milliseconds: milliseconds, lease: lease, memory: memory, onValidated: onValidated)
           }
         }, emit: emit,
         wait: { delay in

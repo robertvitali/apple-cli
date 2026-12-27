@@ -128,7 +128,7 @@ extension MessageEventWatchIntegrationTests {
     }) { storage, stream, lease in
       if afterBaseline {
         let status = try Capture.run(storage: storage, stream: stream, milliseconds: 30000,
-                                     lease: lease, mode: .reconcile)
+                                     lease: lease, mode: .reconcile, memory: fixtureBudget())
         try #require(status == "success")
         try #require(sqlite3_exec(sourceDB, "UPDATE message SET text='changed'", nil, nil, nil) == SQLITE_OK)
       }
@@ -166,7 +166,7 @@ extension MessageEventWatchIntegrationTests {
       var observedWait = false
       let status = try Capture.run(
         storage: observing, stream: stream, milliseconds: releaseReader ? 30000 : 5000,
-        lease: lease, mode: .reconcile, onPageCacheWait: {
+        lease: lease, mode: .reconcile, memory: fixtureBudget(), onPageCacheWait: {
           if !observedWait && releaseReader {
             #expect(sqlite3_exec(reader, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
           }

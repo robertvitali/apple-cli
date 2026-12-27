@@ -18,12 +18,12 @@ enum Start {
   typealias Follow = (RecoveryLease, MessageEventCursor, Duration) throws -> Void
   static func run(
     storage: MessageEventWatchStorage, filter: MessageEventFilter, output: Int32,
-    deadline: ContinuousClock.Instant?,
+    deadline: ContinuousClock.Instant?, memory: MessageEventMemoryBudget,
     then: Follow
   ) throws {
     var assigned: UUID?
     do {
-      try start(storage: storage, filter: filter, output: output, deadline: deadline, then: then) {
+      try start(storage: storage, filter: filter, output: output, deadline: deadline, memory: memory, then: then) {
         assigned = $0
       }
     } catch {
@@ -50,10 +50,10 @@ enum Start {
   }
   private static func start(
     storage: MessageEventWatchStorage, filter: MessageEventFilter, output: Int32,
-    deadline: ContinuousClock.Instant?, then: Follow, assigned: (UUID?) -> Void
+    deadline: ContinuousClock.Instant?, memory: MessageEventMemoryBudget,
+    then: Follow, assigned: (UUID?) -> Void
   ) throws {
     let deadlineLimit = ContinuousClock.now.advanced(by: .seconds(30))
-    let memory = MessageEventMemoryBudget()
     try memory.check()
     let clock = ReplayClock(until: min(deadline ?? deadlineLimit, deadlineLimit), memory: memory)
     try clock.check()
@@ -93,7 +93,8 @@ enum Start {
     }
     let baselineStart = ContinuousClock.now
     let status = try Capture.run(
-      storage: storage, stream: id, milliseconds: remaining(), lease: lease, mode: .reconcile)
+      storage: storage, stream: id, milliseconds: remaining(), lease: lease, mode: .reconcile,
+      memory: memory)
     if let limit = MessageEventCaptureLimit(rawValue: status) { throw limit }
     guard status == "success" else {
       throw InitialCaptureFailure(rawValue: status) ?? .captureFailed

@@ -97,7 +97,7 @@ enum Replay {
     registry: MessageEventWatchRegistry, cursor: MessageEventCursor,
     mode: MessageEventDelivery.Mode, output: Int32,
     milliseconds limit: Int, lease: RecoveryLease,
-    memory: MessageEventMemoryBudget = .init(),
+    memory: MessageEventMemoryBudget,
     onValidated: ((Int64, Int64?) throws -> Void)? = nil
   ) throws -> Int64 {
     defer { withExtendedLifetime(lease) {} }
