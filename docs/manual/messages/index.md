@@ -30,6 +30,7 @@ apple messages
 - [`find-contact`](./find-contact.md) — Fuzzy-search contacts by name/nickname; ranked candidates with confidence scores.
 - [`get`](./get.md) — Read one message by exact conversation identity and exact message identity.
 - [`history`](./history.md) — Read one conversation by exact chat GUID or local chat ROWID.
+- [`notify-anyway`](./notify-anyway.md) — Explicitly request an alert for the newest quietly delivered outgoing iMessage in an open DM.
 - [`preview-creation`](./preview-creation.md) — Preview the recipients and first message for an iMessage DM or group. Never sends.
 - [`reaction`](./reaction/index.md) — Inspect or mutate an exact message reaction.
 - [`recent`](./recent.md) — Recent messages across ALL chats in the last N hours (optionally by contact).

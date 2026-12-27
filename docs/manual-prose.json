@@ -5,6 +5,21 @@
   "apple mail templates": {
     "description": "Templates are `*.md` text files, one per template, in `~/.apple-cli/mail-templates/`. Set `APPLE_MAIL_TEMPLATES_DIR` to use another folder: it names the template folder itself, so `save` and `delete` act directly on the `*.md` files in it, and it should be a folder used only for templates. A leading `~` follows the same rules as the CLI's other path settings: `~`, `~/…` and `~yourname/…` mean your home folder, any other `~` form is refused as a `validation_error` (exit 64), and any other relative value is under the working directory."
   },
+  "apple messages notify-anyway": {
+    "description": "This explicit action can interrupt a recipient during Focus. Ordinary sends and replies never request it. Use `apple messages activity` for a read-only view of local Focus indicators. Unknown does not mean Focus is off.\n\nUse the chat and message row IDs of the newest quietly delivered outgoing text in a direct iMessage chat. `--dry-run` checks the saved target without opening Messages or requesting an alert. Execution requires Accessibility, the unique bubble and Notify Anyway control visible at the end of the open conversation, and the empty message field focused.",
+    "examples": [
+      {
+        "title": "Check the saved target without notifying anyone",
+        "command": "apple messages notify-anyway --chat-rowid 3 --message-rowid 42 --dry-run"
+      },
+      {
+        "title": "Explicitly request an alert for that message",
+        "command": "apple messages notify-anyway --chat-rowid 3 --message-rowid 42 --execute"
+      }
+    ],
+    "notes": "Ambiguous routing, a newer message, unsupported controls or a prior notification request prevent execution. Sandbox runs require an allowed DM and a labeled test message. Do not type or switch chats. The button is conversation-wide. A concurrent message or UI change between checking and pressing can redirect the action. An uncertain request may have interrupted the recipient. Inspect Messages and `apple messages automation activity-status`. Never retry automatically.",
+    "output": "The JSON `data` includes `chat_rowid`, `message_rowid`, `dry_run` and `result`. `would-check-notify-anyway` means the saved message passed preview. `recorded-locally` includes `operation_id` and requires a new local notification marker on that message and disappearance of the button. Neither proves that the recipient received an alert."
+  },
   "apple messages state": {
     "description": "Choose `read`, `unread`, `mute` or `unmute`. Use the local chat and message row IDs of a unique saved text bubble. Preview with `--dry-run` to check the saved target without opening Messages.\n\nFor `--execute`, keep that bubble visible in the open iMessage chat, put Messages in front and focus the empty message field. Give the CLI Accessibility access. The command reads the English Conversation menu and only presses a control if the requested state differs. Leave Messages untouched until completion.",
     "examples": [
@@ -195,14 +210,14 @@
     "notes": "A pending record gates new Messages UI writes until the original operation reaches observed state or is explicitly recovered. Use `--text` to see the pending operation ID, type and phase. Only the `uncertainAfterHandoff` phase is eligible for `messages automation recover`. The JSON output includes `pending` as null or `{operation_id, operation_type, phase}` and `receipts` as `{operation_id, disposition}` records. It does not expose message bodies, recipient addresses or other target values. Reads use the same locked private state root as reaction writes."
   },
   "apple messages automation activity-status": {
-    "description": "Read the pending Messages automation operation and its recovery receipts, including pending typing operations.",
+    "description": "Read the pending Messages automation operation and its recovery receipts, including typing and Notify Anyway requests.",
     "examples": [
       {
         "title": "Check the journal for a pending typing operation",
         "command": "apple messages automation activity-status"
       }
     ],
-    "notes": "Upgrade status readers before enabling a typing writer. Older builds from main refuse a pending typing record. Before downgrading, use this command to verify that no typing operation is pending. The action is messages-automation-activity-status. A pending operation has an operation_id, operation_type and phase. A null pending value means the journal has no unresolved operation. The phase describes the recorded handoff. A typing record does not establish that another device saw a typing indicator. This command acquires the journal lock and can time out while another process holds it."
+    "notes": "Upgrade status readers before using a new operation type. Older builds refuse unfamiliar pending records, including `typing` and `notifyAnyway`. Use the current build for inspection and recovery. Verify no operation is pending before downgrading. The action is messages-automation-activity-status. A pending operation has an operation_id, operation_type and phase. A null pending value means the journal has no unresolved operation. The phase describes the recorded handoff. A typing record does not establish that another device saw a typing indicator. This command acquires the journal lock and can time out while another process holds it."
   },
   "apple messages automation recover": {
     "description": "Explicitly clears a pending Messages automation operation after the operator acknowledges possible late effects. It is for uncertain post-handoff states such as timeout, cancellation, failed verification or crash after a request may have reached Messages.",

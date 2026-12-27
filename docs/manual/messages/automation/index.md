@@ -14,7 +14,7 @@ Inspect or explicitly recover the shared journal for Messages actions that use A
 
 ## Subcommands
 
-- [`activity-status`](./activity-status.md) — Read pending Messages automation state, including typing activity.
+- [`activity-status`](./activity-status.md) — Read pending Messages automation state, including typing and Notify Anyway.
 - [`recover`](./recover.md) — Explicitly recover a pending Messages automation operation.
 - [`status`](./status.md) — Read pending Messages automation state.
 

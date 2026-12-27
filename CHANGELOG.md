@@ -20,6 +20,9 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- `apple messages notify-anyway` explicitly requests an alert for the latest
+  quietly delivered outgoing DM. It checks the local notification record.
+  Ordinary sends and replies never override Focus.
 - `apple messages state` checks the open iMessage conversation and marks it
   read or unread, or turns Hide Alerts on or off. Use `--dry-run` to check
   the saved target before requesting a change with `--execute`.

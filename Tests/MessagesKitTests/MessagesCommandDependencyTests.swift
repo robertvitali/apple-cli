@@ -6819,6 +6819,32 @@ struct MessagesCommandDependencyTests {
     }
 
     @Test(arguments: [false, true])
+    func activityStatusReadsNotifyAnywayWithoutExpandingLegacyOutput(handedOff: Bool) throws {
+        let fixture = try ChatFixture()
+        let dependencies = reactionDependencies(fixture)
+        let root = fixture.homePath + "/messages-automation"
+        let operationID = UUID()
+        let request = MessagesNotifyAnywayRequest(chat: 3, message: 2, fingerprint: Data(repeating: 7, count: 32))
+        try AppleAutomationJournal.withLockedJournal(root: root, deadline: .millisecondsFromNow(1_000)) { lease in
+            try lease.beginForTesting(operationID, request: request.binding().journalRequest)
+            if handedOff { try lease.markUncertainAfterHandoff(operationID: operationID) }
+        }
+        let before = try readReactionJournalSnapshot(root: root)
+        let legacy = try captureCommand { try MessagesAutomationStatus.parse([]).run(dependencies: dependencies) }
+        #expect(legacy.exitCode != nil && legacy.stdout.contains("malformed-state"))
+        let result = try captureCommand { try MessagesAutomationActivityStatus.parse([]).run(dependencies: dependencies) }
+        #expect(result.exitCode == nil)
+        let envelope = try #require(try JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: Any])
+        let data = try #require(envelope["data"] as? [String: Any])
+        #expect(envelope["schema_version"] as? Int == 1)
+        #expect(data["action"] as? String == "messages-automation-activity-status")
+        let pending = try #require(data["pending"] as? [String: String])
+        #expect(pending == ["operation_id": operationID.uuidString, "operation_type": "notifyAnyway",
+                            "phase": handedOff ? "uncertainAfterHandoff" : "preparedBeforeHandoff"])
+        #expect(try readReactionJournalSnapshot(root: root) == before)
+    }
+
+    @Test(arguments: [false, true])
     func activityStatusReadsTypingWithoutExpandingLegacyOutput(handedOff: Bool) throws {
         let fixture = try ChatFixture()
         let dependencies = reactionDependencies(fixture)

@@ -614,7 +614,16 @@ support or live reliability.
     including when that row used another service and its send is pending or
     failed. The successful message in the intended chat could be concurrent.
 13. Focus observation and Notify Anyway are separate explicit operations. No send
-    or reply automatically invokes Notify Anyway.
+    or reply automatically invokes Notify Anyway. `apple messages activity`
+    reports the visible Focus presentation or unknown. Only an explicit
+    `apple messages notify-anyway --execute` can request an alert.
+    The native button acts on the conversation and can target a newer outgoing
+    message. Require the latest eligible saved DM and matching visible text
+    at the end of the transcript. A concurrent message or a change of chat
+    may still redirect a press. Never repeat an uncertain action. Require a
+    new local notification marker on the same quiet message, unchanged route
+    and disappearance of the control. The marker may precede transport, so
+    recipient delivery remains unknown.
 
 ## Event restart and replay contract
 

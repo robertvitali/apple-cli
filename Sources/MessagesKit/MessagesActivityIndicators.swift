@@ -105,21 +105,24 @@ enum MessagesActivityIndicators {
         return value
     }
 
-    static func inspect(transcript: any MessagesAXElement, window: any MessagesAXElement, process: MessagesAXProcess,
-                        deadline: WorkerDeadline) throws -> Result {
+    static func liveLabels(window: any MessagesAXElement, deadline: WorkerDeadline) throws -> Labels {
         try checkMessagesAXDeadline(deadline)
         let accessibility = localizedBundle(
             "/System/iOSSupport/System/Library/AccessibilityBundles/ChatKitFramework.axbundle")
         let chatKit = localizedBundle(
             "/System/iOSSupport/System/Library/PrivateFrameworks/ChatKit.framework")
-        let labels = Labels(
+        return Labels(
             windowTitle: try window.axTitle(deadline: deadline),
             generic: localized("contact.typing.message", table: "Accessibility", bundle: accessibility),
             unknownSender: localized("typing.message.bubble.text.unknown.sender", table: "Accessibility", bundle: accessibility),
             named: localized("contact.typing.message.with.name", table: "Accessibility", bundle: accessibility),
             quiet: localized("UNAVAILABILITY_INDICATOR_TITLE_FORMAT", table: "ChatKit", bundle: chatKit),
             button: localized("NOTIFY_ANYWAY_BUTTON_TITLE", table: "ChatKit", bundle: chatKit))
+    }
 
+    static func inspect(transcript: any MessagesAXElement, window: any MessagesAXElement, process: MessagesAXProcess,
+                        deadline: WorkerDeadline) throws -> Result {
+        let labels = try liveLabels(window: window, deadline: deadline)
         func prove(_ element: any MessagesAXElement, parent: any MessagesAXElement) throws {
             guard try element.parent(deadline: deadline)?.sameIdentity(as: parent) == true,
                   try element.window(deadline: deadline)?.sameIdentity(as: window) == true else {

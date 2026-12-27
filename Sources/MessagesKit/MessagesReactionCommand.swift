@@ -224,7 +224,7 @@ private enum AutomationStatusView: String {
         case .reactionSet, .replySend, .editMessage, .undoSend, .readState,
              .muteState, .attachmentRetrieve, .conversationCreate:
             break
-        case .typing:
+        case .typing, .notifyAnyway:
             // Keep the original command's response for a record outside its schema.
             if self == .legacy { throw AppleAutomationJournal.Error.malformedState }
         }
@@ -754,7 +754,7 @@ struct MessagesAutomationStatus: ParsableCommand {
 
 struct MessagesAutomationActivityStatus: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "activity-status",
-                                                    abstract: "Read pending Messages automation state, including typing activity.")
+                                                    abstract: "Read pending Messages automation state, including typing and Notify Anyway.")
     @OptionGroup var global: GlobalOptions
     func run() throws { try run(dependencies: .live) }
     func run(dependencies: MessagesCommandDependencies) throws {

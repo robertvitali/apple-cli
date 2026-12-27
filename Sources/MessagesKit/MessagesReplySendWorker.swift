@@ -328,6 +328,7 @@ struct MessagesWorkerRegistry: WorkerOperationRegistry, @unchecked Sendable {
     }
 
     func operation(for command: WorkerCommand) -> (any WorkerOperation)? {
+        if command.name == "messages.notify-anyway" { return MessagesNotifyAnywayWorker.operation(for: command) }
         if command.name == "messages.state" { return MessagesStateWorker.operation(for: command) }
         if command.name == "messages.typing" { return MessagesTypingWorker.operation(for: command) }
         if command.name == "messages.undo-send" { return undoSend.operation(for: command) }

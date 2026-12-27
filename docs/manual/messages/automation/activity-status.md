@@ -1,6 +1,6 @@
 # apple messages automation activity-status
 
-Read pending Messages automation state, including typing activity.
+Read pending Messages automation state, including typing and Notify Anyway.
 
 ## Synopsis
 
@@ -10,7 +10,7 @@ apple messages automation activity-status
 
 ## Description
 
-Read the pending Messages automation operation and its recovery receipts, including pending typing operations.
+Read the pending Messages automation operation and its recovery receipts, including typing and Notify Anyway requests.
 
 ## Inherited options
 
@@ -37,7 +37,7 @@ apple messages automation activity-status
 
 ## Notes
 
-Upgrade status readers before enabling a typing writer. Older builds from main refuse a pending typing record. Before downgrading, use this command to verify that no typing operation is pending. The action is messages-automation-activity-status. A pending operation has an operation_id, operation_type and phase. A null pending value means the journal has no unresolved operation. The phase describes the recorded handoff. A typing record does not establish that another device saw a typing indicator. This command acquires the journal lock and can time out while another process holds it.
+Upgrade status readers before using a new operation type. Older builds refuse unfamiliar pending records, including `typing` and `notifyAnyway`. Use the current build for inspection and recovery. Verify no operation is pending before downgrading. The action is messages-automation-activity-status. A pending operation has an operation_id, operation_type and phase. A null pending value means the journal has no unresolved operation. The phase describes the recorded handoff. A typing record does not establish that another device saw a typing indicator. This command acquires the journal lock and can time out while another process holds it.
 
 ## Output
 

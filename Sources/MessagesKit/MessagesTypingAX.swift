@@ -39,6 +39,20 @@ struct MessagesTypingAX {
             guard role != "AXSheet", role != "AXDialog" else { throw drift }
             return false
         }
+        return try resolve(graph, text: text, process: process, window: window,
+                           deadline: deadline, retaining: prior, visible: visible)
+    }
+
+    // Consumers that already gathered an entire window must enforce the
+    // same uniqueness and ancestry checks in that exact snapshot.
+    static func resolve(_ graph: MessagesAXNavigator.ChildGraph, text: String,
+                        process: MessagesAXProcess, window: Element, deadline: WorkerDeadline,
+                        retaining prior: Self?, visible: @escaping Visibility) throws -> Self {
+        let drift = MessagesAXNavigationError.targetDrift
+        guard !graph.nodes.isEmpty, graph.nodes[0].element.sameIdentity(as: window),
+              !graph.nodes.contains(where: { $0.role == "AXSheet" || $0.role == "AXDialog" }) else {
+            throw drift
+        }
         let nodes = graph.nodes
         func one(_ id: String, matching: (Element) throws -> Bool = { _ in true }) throws -> Int {
             let matches = try nodes.indices.filter { i in
