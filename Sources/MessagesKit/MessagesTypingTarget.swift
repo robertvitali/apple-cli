@@ -32,19 +32,20 @@ struct MessagesTypingTarget {
         return Data(hash.finalize())
     }
 
-    func authorize(_ gate: MessagesWriteGuard.Gate) throws {
+    func authorize(_ gate: MessagesWriteGuard.Gate, operation: String = "Typing") throws {
         if gate.sandboxActive {
             guard identity.chatStyle == 45, identity.participantHandles.count == 1,
                   let address = identity.participantHandles.first,
                   Send.isAllowlisted(address, among: gate.allowedRecipients),
                   !gate.sandboxPrefix.isEmpty, text.utf8.starts(with: gate.sandboxPrefix.utf8) else {
-                throw AppleError.safetyViolation("Typing requires a labeled message and one allowed direct recipient.", sandbox: true)
+                throw AppleError.safetyViolation("\(operation) requires a labeled message and one allowed direct recipient.", sandbox: true)
             }
         }
     }
 
     static func read(path: String, chat: Int64, message: Int64, deadline: WorkerDeadline,
-                     checkUniqueText: Bool = false) throws -> Self {
+                     checkUniqueText: Bool = false,
+                     validate: (SQLiteReadTransaction, MessagesUndoSendIdentity.Snapshot) throws -> Void = { _, _ in }) throws -> Self {
         try checkMessagesAXDeadline(deadline)
         return try SQLiteReader.withBoundedReadTransaction(path: path,
             limits: .init(timeout: min(8, Double(deadline.remainingNanoseconds) / 1e9),
@@ -75,6 +76,7 @@ struct MessagesTypingTarget {
                 try MessagesReplyWorkerTarget(databasePath: path).checkUniqueBubble(
                     in: scope, excluding: message, literal: Data(text.utf8), encoding: encoding, deadline: deadline)
             }
+            try validate(scope, id)
             return Self(identity: id, text: text, latest: row.values["newest"] == .integer(message))
         }
     }

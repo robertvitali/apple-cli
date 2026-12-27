@@ -5,6 +5,21 @@
   "apple mail templates": {
     "description": "Templates are `*.md` text files, one per template, in `~/.apple-cli/mail-templates/`. Set `APPLE_MAIL_TEMPLATES_DIR` to use another folder: it names the template folder itself, so `save` and `delete` act directly on the `*.md` files in it, and it should be a folder used only for templates. A leading `~` follows the same rules as the CLI's other path settings: `~`, `~/…` and `~yourname/…` mean your home folder, any other `~` form is refused as a `validation_error` (exit 64), and any other relative value is under the working directory."
   },
+  "apple messages state": {
+    "description": "Choose `read`, `unread`, `mute` or `unmute`. Use the local chat and message row IDs of a unique saved text bubble. Preview with `--dry-run` to check the saved target without opening Messages.\n\nFor `--execute`, keep that bubble visible in the open iMessage chat, put Messages in front and focus the empty message field. Give the CLI Accessibility access. The command reads the English Conversation menu and only presses a control if the requested state differs. Leave Messages untouched until completion.",
+    "examples": [
+      {
+        "title": "Preview muting a conversation",
+        "command": "apple messages state mute --chat-rowid 3 --message-rowid 42 --dry-run"
+      },
+      {
+        "title": "Mark the open conversation unread",
+        "command": "apple messages state unread --chat-rowid 3 --message-rowid 42 --execute"
+      }
+    ],
+    "notes": "The change applies to the whole conversation. Marking read can send receipts. Marking unread cannot retract them. Muting changes Hide Alerts. Shared or ambiguous targets, unknown settings and unsupported menus stop the operation. In sandbox mode use an allowed DM and a labeled test message.\n\nThe menu and chat are checked in separate calls. A concurrent change can affect the wrong conversation or reverse the intended setting. If the result is uncertain, inspect Messages and `apple messages automation activity-status`. Never retry automatically.",
+    "output": "The JSON `data` includes `chat_rowid`, `message_rowid`, `action`, `dry_run` and `result`. Preview returns `would-check-conversation`. Execution returns `already-satisfied` or `verified` with the observed `unread` and `muted` values. A verified change includes `operation_id`. Observations describe this Mac only."
+  },
   "apple messages typing": {
     "description": "Choose `on`, `status` or `off`. Both `on` and `off` require explicit `--execute` for a live action. Use `--dry-run` for a read-only preview. `status` is read-only.\n\nKeep one iMessage conversation open in front with the empty message field focused. Choose a unique, visible, saved plain text bubble at part 0. Accessibility access is required. Leave Messages alone until the command finishes. The worker inserts one space and checks the field again before clearing it. Another edit between those calls could be overwritten. No message is sent.",
     "examples": [

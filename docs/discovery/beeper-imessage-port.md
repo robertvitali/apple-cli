@@ -571,7 +571,15 @@ support or live reliability.
     On uncertainty inspect automation status and the conversation. Never
     automatically retry. Recipients can retain copies.
 11. Read/unread and mute/unmute verify final state. History reads do not drive AX
-    or silently mark a conversation read.
+    or silently mark a conversation read. Use `apple messages state` with
+    `read`, `unread`, `mute` or `unmute`. Preview checks the stored address.
+    Execution checks a unique visible text bubble and the focused empty field.
+    Only the open chat's English Conversation menu is eligible. Do not select
+    a sidebar preview by name. Require known read state and Hide Alerts mark,
+    skip an already satisfied request, and independently observe both controls
+    after a change. A concurrent chat or state change can redirect a press or
+    reverse the intended toggle. Keep Messages untouched. Reading may send
+    read receipts. Never repeat a press after an uncertain result.
 12. DM/group creation previews resolved recipients and initial content; upstream
     requires an initial send, so the command documents that side effect. Return
     the verified conversation identity, never a boolean when resolution fails.

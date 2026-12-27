@@ -20,6 +20,9 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- `apple messages state` checks the open iMessage conversation and marks it
+  read or unread, or turns Hide Alerts on or off. Use `--dry-run` to check
+  the saved target before requesting a change with `--execute`.
 - `apple messages typing` starts a timed local typing session, checks its
   operation ID and requests an early stop. `apple messages activity` reads
   visible typing and Focus indicators. Both use a saved text message in the
