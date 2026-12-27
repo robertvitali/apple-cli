@@ -4,6 +4,106 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesAttachmentAXPressTests {
+    @Test func ambiguousImageWindowsDoNotAuthorizeNavigation() throws {
+        let fx = AttachmentPressFixture()
+        fx.root.directWindowNodes = [fx.window, AttachmentPressNode(role: "AXWindow")]
+        #expect(throws: (any Error).self) {
+            try MessagesAttachmentImagePress.needsNeighbors(name: "example.heic", driver: fx,
+                                                             deadline: .millisecondsFromNow(5000))
+        }
+        #expect(fx.message.performed.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func selectedImageDoesNotRequireNeighbors(_ selected: Bool) throws {
+        let fx = AttachmentPressFixture()
+        let name = "image-01234567-89AB-4DEF-8123-456789ABCDEF.heic"
+        fx.message.roleName = "AXButton"
+        fx.message.descriptionText = "Attachment, " + name + ", Image"
+        fx.message.isSelected = selected
+        let deadline = WorkerDeadline.millisecondsFromNow(5000)
+        let needsNeighbors = try MessagesAttachmentImagePress.needsNeighbors(name: name, driver: fx, deadline: deadline)
+        #expect(needsNeighbors == !selected)
+        if selected {
+            try MessagesAttachmentAXPress(driver: fx, isTargetEligible: fx.eligible).perform(
+                messageGUID: "synthetic-message", nativePartIndex: 0, nativePartGUID: nil, deadline: deadline,
+                expectedImageName: name, validateTarget: { .pending })
+            #expect(fx.message.performed == ["AXPress"])
+        }
+    }
+
+    @Test(arguments: ["verified", "duplicate", "missing", "reordered", "changed", "stale",
+                      "disabled", "moved", "selection", "unavailable", "unknown-neighbor", "wrong-name", "button", "interposed"])
+    func imagePressRequiresRepeatedExactEvidence(_ change: String) throws {
+        let fx = AttachmentPressFixture()
+        fx.onOpen = { Issue.record("must not navigate") }
+        let identity = MessagesAttachmentImageIdentity(
+            left: .init(message: 1, attachment: 10, name: "earlier-file.png"),
+            target: .init(message: 2, attachment: 20, name: "image-01234567-89AB-4DEF-8123-456789ABCDEF.heic"),
+            right: .init(message: 3, attachment: 30, name: "later-file.png"))
+        var buttons: [AttachmentPressNode] = []
+        func group(_ name: String) -> AttachmentPressNode {
+            let group = AttachmentPressNode(role: "AXGroup", selected: false)
+            group.parentNode = fx.transcript
+            group.owner = fx.window
+            let button = AttachmentPressNode(role: "AXButton", selected: false)
+            button.pressActions = ["AXPress", "Name:React"]
+            button.parentNode = group
+            button.owner = fx.window
+            button.descriptionText = "Attachment, " + name + ", Image"
+            group.descriptionText = button.descriptionText
+            group.childrenNodes = [button]
+            buttons.append(button)
+            return group
+        }
+        let groups = [identity.previous, identity.name, identity.next].map(group)
+        fx.transcript.childrenNodes = groups
+        let press = MessagesAttachmentImagePress(driver: fx, identity: identity)
+        var rechecked = false
+        do {
+            try press.perform(deadline: .millisecondsFromNow(5000), diagnostic: MessagesAttachmentDiagnostic()) {
+                rechecked = true
+                switch change {
+                case "duplicate": fx.transcript.childrenNodes.append(group(identity.name))
+                case "missing": fx.transcript.childrenNodes.removeLast()
+                case "reordered": fx.transcript.childrenNodes.swapAt(0, 2)
+                case "changed": fx.transcript.childrenNodes[1] = group(identity.name)
+                case "stale": return false
+                case "disabled": buttons[1].enabledValue = false
+                case "moved": buttons[1].parentNode = groups[0]
+                case "selection": buttons[2].isSelected = true
+                case "unavailable": buttons[1].isSelected = nil
+                case "unknown-neighbor": buttons[0].isSelected = nil
+                case "wrong-name": buttons[1].descriptionText = "Attachment, prefix" + identity.name + ", Image"
+                case "button": buttons[1].pressActions = ["Name:React"]
+                case "interposed": fx.transcript.childrenNodes.insert(group("other-file.png"), at: 1)
+                default: break
+                }
+                return true
+            }
+            #expect(change == "verified")
+        } catch { #expect(change != "verified") }
+        #expect(rechecked)
+        #expect(buttons[1].performed == (change == "verified" ? ["AXPress"] : []))
+        #expect(buttons.flatMap(\.performed).count == (change == "verified" ? 1 : 0))
+    }
+
+    @Test(arguments: [MessagesAXNavigationError.deadlineExpired, .targetDrift])
+    func discoveryFailureIsReportedWithoutPress(_ failure: MessagesAXNavigationError) throws {
+        let fx = AttachmentPressFixture()
+        let diagnostic = MessagesAttachmentDiagnostic()
+        fx.transcript.onChildRead = { throw failure }
+        do {
+            try MessagesAttachmentAXPress(driver: fx, isTargetEligible: fx.eligible).perform(
+                messageGUID: "synthetic-message", nativePartIndex: 0, nativePartGUID: nil,
+                deadline: .millisecondsFromNow(5000), diagnostic: diagnostic, validateTarget: { .pending })
+            Issue.record("expected route failure")
+        } catch {
+            #expect(diagnostic.detail(error) == "attachment-unverified:route:\(failure.rawValue)")
+        }
+        #expect(fx.message.performed.isEmpty)
+    }
+
     @Test(arguments: ["navigation", "enabled", "actions", "press", "revalidation"])
     func diagnosticPreservesFailureAndPressCount(_ stage: String) throws {
         let fx = AttachmentPressFixture()
@@ -194,6 +294,8 @@ private final class AttachmentPressFixture: MessagesReactionAXDriving {
 
     func checkAccessibilityTrusted(prompt: Bool) -> Bool { true }
     func openMessages(url: URL, deadline: WorkerDeadline) throws -> MessagesAXProcess { try onOpen?(); return process }
+    var running = true
+    func runningMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess? { running ? process : nil }
     func canonicalMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess { process }
     func messagesProcessIsFrontmost(_ process: MessagesAXProcess, deadline: WorkerDeadline) throws -> Bool { true }
     func focusedElement(deadline: WorkerDeadline) throws -> (any MessagesAXElement)? { nil }
@@ -216,6 +318,8 @@ private final class AttachmentPressNode: MessagesAXElement {
     var id: String?
     var subroleName: String?
     var title: String?
+    var descriptionText: String?
+    var onChildRead: (() throws -> Void)?
     var mainValue: Bool?
     var focusValue: Bool?
     weak var parentNode: (any MessagesAXElement)?
@@ -261,7 +365,7 @@ private final class AttachmentPressNode: MessagesAXElement {
 
     func role(deadline: WorkerDeadline) throws -> String { try checkMessagesAXDeadline(deadline); return roleName }
     func identifier(deadline: WorkerDeadline) throws -> String? { try checkMessagesAXDeadline(deadline); return id }
-    func axDescription(deadline: WorkerDeadline) throws -> String? { nil }
+    func axDescription(deadline: WorkerDeadline) throws -> String? { descriptionText }
     func axValue(deadline: WorkerDeadline) throws -> String? { nil }
     func candidateValueText(deadline: WorkerDeadline) throws -> String? { nil }
     func axTitle(deadline: WorkerDeadline) throws -> String? { title }
@@ -292,6 +396,7 @@ private final class AttachmentPressNode: MessagesAXElement {
     }
     func children(limit: Int, deadline: WorkerDeadline) throws -> [any MessagesAXElement] {
         try checkMessagesAXDeadline(deadline)
+        try onChildRead?()
         return childrenNodes
     }
     func childrenInNavigationOrder(limit: Int, deadline: WorkerDeadline) throws -> [any MessagesAXElement]? { nil }
@@ -339,6 +444,11 @@ private final class AttachmentPressNode: MessagesAXElement {
         let command = try WorkerCommand(name: "messages.attachment.retrieve", payload: captured.request.workerPayloadData())
         try afterResolution()
         driver.message.pressActions = ["AXPress", "Name:React"]
+        return try runAttachmentWorker(fx, driver: driver, command: command)
+    }
+
+    private func runAttachmentWorker(_ fx: ChatFixture, driver: AttachmentPressFixture,
+                                     command: WorkerCommand) throws -> WorkerOperationResult {
         let registry = MessagesAttachmentRetrievalWorkerRegistry(driver: driver, databasePath: fx.path, homeDirectory: fx.homePath)
         let operation = try #require(registry.operation(for: command))
         let identity = WorkerProcessIdentity(pid: 1, parentPID: 0, uid: 1, gid: 1,
@@ -346,6 +456,86 @@ private final class AttachmentPressNode: MessagesAXElement {
         let request = WorkerRequest(schemaVersion: 1, operationID: UUID(), nonce: UUID(), deadline: .millisecondsFromNow(5000),
             parent: identity, workerExecutable: .init(uid: 1, gid: 1, device: 1, inode: 1, path: "/tmp/apple"), command: command)
         return try operation.run(request, deadline: request.deadline)
+    }
+
+    @Test(arguments: ["selected", "changed", "uncertain", "closed", "not-running"])
+    func navigationCanSelectAnImageWithoutNeighbors(_ scenario: String) throws {
+        let db = MessagesAttachmentImageIdentityTests()
+        let fx = try db.fixture()
+        try fx.exec("DELETE FROM chat_message_join WHERE chat_id=3 AND message_id=62")
+        let payload = try db.capture(fx)
+        let driver = AttachmentPressFixture()
+        let button = driver.message
+        button.roleName = "AXButton"
+        button.descriptionText = "Attachment, image-01234567-89AB-4DEF-8123-456789ABCDEF.heic, Image"
+        button.isSelected = false
+        button.pressActions = ["AXPress", "Name:React"]
+        if scenario == "closed" { driver.root.directWindowNodes = [] }
+        if scenario == "not-running" { driver.running = false }
+        var opened = 0
+        driver.onOpen = {
+            opened += 1
+            driver.running = true
+            driver.root.directWindowNodes = [driver.window]
+            button.isSelected = true
+            if scenario == "changed" { button.descriptionText = "Attachment, changed.png, Image" }
+        }
+        button.onPerform = {
+            if scenario == "uncertain" { throw MessagesAXNavigationError.axFailure }
+            try fx.exec("UPDATE attachment SET transfer_state=5, filename='~/Library/Messages/Attachments/zz/apple-cli-present.png' WHERE ROWID=81")
+        }
+        let result = try runAttachmentWorker(fx, driver: driver, command: MessagesAttachmentRetrievalBinding(payload).command)
+        #expect(opened == 1)
+        #expect(result.category == (["selected", "closed", "not-running"].contains(scenario) ? .ack : .failed))
+        #expect(button.performed == (scenario == "changed" ? [] : ["AXPress"]))
+    }
+
+    @Test(arguments: [false, true])
+    func unselectedImageVerifiesFinalFileAfterSingleButtonPress(_ drift: Bool) throws {
+        let db = MessagesAttachmentImageIdentityTests()
+        let fx = try db.fixture()
+        let payload = try db.capture(fx)
+        let target = try #require(try MessagesAttachmentImageIdentity.read(
+            payload: payload, databasePath: fx.path, deadline: .millisecondsFromNow(5000)))
+        let driver = AttachmentPressFixture()
+        driver.onOpen = { Issue.record("an already visible image must not navigate") }
+        var buttons: [AttachmentPressNode] = []
+        driver.transcript.childrenNodes = [target.previous, target.name, target.next].map { name in
+            let group = AttachmentPressNode(role: "AXGroup", selected: false)
+            let button = AttachmentPressNode(role: "AXButton", selected: false)
+            group.parentNode = driver.transcript
+            group.owner = driver.window
+            group.descriptionText = "Attachment, " + name + ", Image"
+            button.parentNode = group
+            button.owner = driver.window
+            button.pressActions = ["AXPress", "Name:React"]
+            button.descriptionText = group.descriptionText
+            group.childrenNodes = [button]
+            buttons.append(button)
+            return group
+        }
+        buttons[1].onPerform = {
+            // Messages can publish a different local path on completion.
+            try fx.exec("UPDATE attachment SET transfer_state=5, filename='~/Library/Messages/Attachments/zz/apple-cli-present.png' WHERE ROWID=81")
+        }
+        if drift {
+            buttons[1].onActionsRead = { buttons[1].descriptionText = "Changed" }
+            defer { buttons[1].onActionsRead = nil }
+            let result = try runImageOperation(fx, driver: driver, payload: payload)
+            #expect(result.category == .failed)
+            #expect(buttons.allSatisfy { $0.performed.isEmpty })
+        } else {
+            let result = try runImageOperation(fx, driver: driver, payload: payload)
+            #expect(result.category == .ack)
+            #expect(result.detail == "attachment-retrieval-downloaded-verified")
+            #expect(buttons.map(\.performed) == [[], ["AXPress"], []])
+        }
+    }
+
+    private func runImageOperation(_ fx: ChatFixture, driver: AttachmentPressFixture,
+                                   payload: MessagesAttachmentRetrievalRequest) throws -> WorkerOperationResult {
+        let command = try WorkerCommand(name: "messages.attachment.retrieve", payload: payload.workerPayloadData())
+        return try runAttachmentWorker(fx, driver: driver, command: command)
     }
 
     @Test(arguments: ["stable", "selected-transfer", "sibling-path", "recipient", "membership"])

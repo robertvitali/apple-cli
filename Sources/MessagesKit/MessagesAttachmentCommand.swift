@@ -80,12 +80,9 @@ struct MessagesAttachmentTargetOptions: ParsableArguments {
 
 struct MessagesAttachmentRetrieve: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "retrieve",
-        abstract: "Request attachment loading through Messages and verify local availability.")
+        abstract: "Load an attachment with --execute and verify local availability. Use --dry-run to preview.")
     @OptionGroup var global: GlobalOptions
     @OptionGroup var target: MessagesAttachmentTargetOptions
-    @Flag(name: .customLong("experimental-ui-handoff"), help: "Allow bounded Messages UI attachment loading.")
-    var experimentalUIHandoff = false
-
     func run() throws { try run(dependencies: .live, databasePath: ChatDB.defaultPath()) }
 
     func resolve(dependencies: MessagesCommandDependencies, databasePath: String,
@@ -112,8 +109,8 @@ struct MessagesAttachmentRetrieve: ParsableCommand {
                 }
                 return
             }
-            guard experimentalUIHandoff else {
-                throw AppleError.validation("pass --experimental-ui-handoff to execute attachment retrieval")
+            guard global.execute else {
+                throw AppleError.validation("pass --execute to retrieve the attachment or --dry-run to preview")
             }
             let stateRoot = try dependencies.messagesAutomationStateRoot()
             let outcome = try dependencies.launchObservedWorker(WorkerObservedAction(

@@ -106,7 +106,8 @@ struct MessagesAXNavigator {
     }
 
     func captureInitialRoute(process: MessagesAXProcess, isTargetEligible: TargetEligibility,
-                             deadline: WorkerDeadline) throws -> MessagesAXRoute {
+                             deadline: WorkerDeadline,
+                             localTimeout: MessagesAXNavigationError = .targetDrift) throws -> MessagesAXRoute {
         let started = readinessNow()
         let cap: UInt64 = 750_000_000
         let localDeadline = WorkerDeadline.millisecondsFromNow(750)
@@ -115,9 +116,9 @@ struct MessagesAXNavigator {
         var expectedTranscript: (any MessagesAXElement)?
         func remainingLocalBudget() throws -> UInt64 {
             try checkMessagesAXDeadline(deadline)
-            if readDeadline.expired { throw MessagesAXNavigationError.targetDrift }
+            if readDeadline.expired { throw localTimeout }
             let now = readinessNow()
-            guard now >= started, now - started < cap else { throw MessagesAXNavigationError.targetDrift }
+            guard now >= started, now - started < cap else { throw localTimeout }
             return cap - (now - started)
         }
         for attempt in 0...15 {
@@ -138,11 +139,11 @@ struct MessagesAXNavigator {
                 }
             } catch MessagesAXNavigationError.deadlineExpired {
                 try checkMessagesAXDeadline(deadline)
-                throw MessagesAXNavigationError.targetDrift
+                throw localTimeout
             }
             guard attempt < 15 else { throw MessagesAXNavigationError.targetDrift }
             let pause = min(50_000_000, try remainingLocalBudget(), readDeadline.remainingNanoseconds)
-            guard pause > 0 else { throw MessagesAXNavigationError.targetDrift }
+            guard pause > 0 else { throw localTimeout }
             readinessPause(pause)
             try checkMessagesAXDeadline(deadline)
         }

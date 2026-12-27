@@ -20,6 +20,11 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- Use `apple messages attachment retrieve --execute` to load an attachment.
+  This replaces the attachment command's `--experimental-ui-handoff` flag.
+  A pending incoming image with a supported UUID filename can be matched in
+  the open conversation using the file messages on both sides. The CLI
+  verifies the saved transfer state and local file before reporting success.
 - `apple messages notify-anyway` explicitly requests an alert for the latest
   quietly delivered outgoing DM. It checks the local notification record.
   Ordinary sends and replies never override Focus.

@@ -10,7 +10,7 @@ apple messages attachment
 
 ## Subcommands
 
-- [`retrieve`](./retrieve.md) — Request attachment loading through Messages and verify local availability.
+- [`retrieve`](./retrieve.md) — Load an attachment with --execute and verify local availability. Use --dry-run to preview.
 - [`status`](./status.md) — Inspect the transfer and local readability of one exact attachment part.
 
 ## Inherited options

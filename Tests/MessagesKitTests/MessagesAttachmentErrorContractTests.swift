@@ -54,7 +54,7 @@ import Testing
         do {
             try Output.withStreams(CLIStreams(stdout: stdout, stderr: stderr)) {
                 try MessagesAttachmentRetrieve.parse(["--chat-rowid", "3", "--message-rowid", message,
-                    "--part-index", part, execute ? "--execute" : "--dry-run", "--experimental-ui-handoff"]).run(dependencies: dependencies, databasePath: fx.path)
+                    "--part-index", part, execute ? "--execute" : "--dry-run"]).run(dependencies: dependencies, databasePath: fx.path)
             }
         } catch let exit as ExitCode { exitCode = exit.rawValue }
         let envelope = try #require(JSONSerialization.jsonObject(with: stdout.data) as? [String: Any])
@@ -104,7 +104,7 @@ import Testing
         do {
             try Output.withStreams(CLIStreams(stdout: stdout, stderr: stderr)) {
                 try MessagesAttachmentRetrieve.parse(["--chat-rowid", "3", "--message-rowid", "60",
-                    "--part-index", "0", "--experimental-ui-handoff"])
+                    "--part-index", "0", "--execute"])
                     .run(dependencies: dependencies, databasePath: fx.path)
             }
         } catch let exit as ExitCode { exitCode = exit.rawValue }

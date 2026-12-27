@@ -45,10 +45,10 @@ import Testing
         return try #require(envelope["data"] as? [String: Any])
     }
 
-    @Test func dryRunWinsAndOptInIsRequiredBeforeLaunch() throws {
+    @Test func dryRunWinsAndExecutionIsExplicit() throws {
         let fx = try fixture()
         let deps = dependencies(fx) { _ in
-            Issue.record("preview or missing opt-in launched a worker")
+            Issue.record("preview or missing execution flag launched a worker")
             throw WorkerProtocolError.malformedFrame
         }
         let preview = try run(fx, flags: ["--dry-run", "--execute"], dependencies: deps)
@@ -56,7 +56,11 @@ import Testing
         #expect(try decodedData(preview.0)["dry_run"] as? Bool == true)
         let refused = try run(fx, flags: [], dependencies: deps)
         #expect(refused.1 != nil)
-        #expect(refused.0.contains("experimental-ui-handoff"))
+        #expect(refused.0.contains("--execute"))
+        #expect(!MessagesAttachmentRetrieve.helpMessage().contains("--experimental-ui-handoff"))
+        #expect(throws: (any Error).self) {
+            try MessagesAttachmentRetrieve.parse(["--experimental-ui-handoff"])
+        }
     }
 
     @Test func retrievalChecksExpectedAttachmentBeforeLaunchingWorker() throws {
@@ -72,7 +76,7 @@ import Testing
 
         for expected in ["original-transfer", "A10", "a10 ", ""] {
             let flags = ["--expected-attachment-guid", expected]
-            for mode in [["--dry-run"], ["--execute", "--experimental-ui-handoff"]] {
+            for mode in [["--dry-run"], ["--execute"]] {
                 let refused = try run(fx, flags: flags + mode, dependencies: deps)
                 #expect(refused.1 == AppleExit.usage)
                 #expect(refused.0.contains("expected attachment GUID"))
@@ -128,7 +132,7 @@ import Testing
             }
             return .verificationFailed
         }
-        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        let result = try run(fx, flags: ["--execute"], dependencies: deps)
         #expect(result.1 != nil)
         #expect(result.0.contains("recover before retrying"))
     }
@@ -162,7 +166,7 @@ import Testing
             #expect(try action.verify(resolved, response, context) == nil)
             return .verificationFailed
         }
-        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        let result = try run(fx, flags: ["--execute"], dependencies: deps)
         #expect(result.1 != nil)
     }
 
@@ -177,7 +181,7 @@ import Testing
             let verification = try #require(try action.verify(resolved, response, context))
             return .observedState(operationID: id, verification: verification)
         }
-        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        let result = try run(fx, flags: ["--execute"], dependencies: deps)
         #expect(result.1 == nil)
         #expect(try decodedData(result.0)["dry_run"] as? Bool == false)
         #expect(try decodedData(result.0)["executed"] as? Bool == true)
@@ -195,7 +199,7 @@ import Testing
             }
             return .childRefusedOrFailed(detail)
         }
-        let result = try run(fx, flags: ["--experimental-ui-handoff"], dependencies: deps)
+        let result = try run(fx, flags: ["--execute"], dependencies: deps)
         let envelope = try #require(JSONSerialization.jsonObject(with: Data(result.0.utf8)) as? [String: Any])
         let error = try #require(envelope["error"] as? [String: Any])
         #expect(envelope["ok"] as? Bool == false)

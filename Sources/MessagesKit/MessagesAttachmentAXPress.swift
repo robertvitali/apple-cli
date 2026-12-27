@@ -9,7 +9,8 @@ struct MessagesAttachmentAXPress {
     let isTargetEligible: MessagesAXNavigator.TargetEligibility
 
     func perform(messageGUID: String, nativePartIndex: Int, nativePartGUID: String?,
-                 deadline: WorkerDeadline, diagnostic: MessagesAttachmentDiagnostic? = nil, validateTarget: () throws -> MessagesAttachmentRetrievalState.Outcome) throws {
+                 deadline: WorkerDeadline, diagnostic: MessagesAttachmentDiagnostic? = nil,
+                 expectedImageName: String? = nil, validateTarget: () throws -> MessagesAttachmentRetrievalState.Outcome) throws {
         diagnostic?.record(.trust)
         try checkMessagesAXDeadline(deadline)
         let url = try NativeMessagesURL.message(messageGUID: messageGUID,
@@ -22,7 +23,8 @@ struct MessagesAttachmentAXPress {
         let process = try driver.openMessages(url: url, deadline: deadline)
         let navigator = MessagesAXNavigator(driver: driver)
         diagnostic?.record(.route)
-        let route = try navigator.captureInitialRoute(process: process, isTargetEligible: isTargetEligible, deadline: deadline)
+        let route = try navigator.captureInitialRoute(process: process, isTargetEligible: isTargetEligible, deadline: deadline,
+                                                      localTimeout: .deadlineExpired)
         diagnostic?.record(.revalidation)
         guard try needsPress(validateTarget()) else { return }
         diagnostic?.record(.enabled)
@@ -43,6 +45,12 @@ struct MessagesAttachmentAXPress {
         guard !route.selected.sameIdentity(as: route.transcript) else { throw MessagesAXNavigationError.targetDrift }
         try route.proveDescendant(route.transcript, of: route.window, deadline: deadline)
         try route.proveDescendant(route.selected, of: route.transcript, deadline: deadline)
+        if let expectedImageName {
+            guard try MessagesAttachmentImagePress.matches(route.selected.axDescription(deadline: deadline),
+                                                          name: expectedImageName) else {
+                throw MessagesAXNavigationError.targetDrift
+            }
+        }
         diagnostic?.record(.frontmost)
         guard try driver.messagesProcessIsFrontmost(process, deadline: deadline) else { throw MessagesAXNavigationError.targetDrift }
         try checkMessagesAXDeadline(deadline)

@@ -91,6 +91,15 @@ struct MessagesAttachmentDownloadObservation: WorkerOperation, Sendable {
         return before.count == after.count && zip(before, after).allSatisfy { Self.sameFileEvidence($0, $1) }
     }
 
+    func pendingImageName(deadline: WorkerDeadline) throws -> String? {
+        guard !payload.isFromMe, payload.membershipCount == 1 else { return nil }
+        let items = try boundItems(deadline: deadline)
+        guard items.count == 1, let item = items.first, item.transfer.raw == 0,
+              let filename = item.filename, let leaf = filename.split(separator: "/").last,
+              MessagesAttachmentImageIdentity.valid(String(leaf)) else { return nil }
+        return String(leaf)
+    }
+
     private func boundItems(deadline: WorkerDeadline, beforeBinding: () -> Void = {}) throws -> [MessagesAttachmentSnapshot.Item] {
         let capture = try MessagesAttachmentTargetResolver.read(databasePath: databasePath,
             chat: .rowid(payload.chatRowid), message: .rowid(payload.messageRowid), partIndex: payload.nativePartIndex,
@@ -148,6 +157,33 @@ private struct MessagesAttachmentRetrievalWorkerOperation: WorkerOperation, @unc
             let sequence = MessagesAttachmentRetrievalSequence(observe: { bounded in
                 try observe(bounded, verification: diagnostic.stage == .verificationRead)
             }, requestDownload: { bounded in
+                func imageIdentity() throws -> MessagesAttachmentImageIdentity? {
+                    try MessagesAttachmentImageIdentity.read(payload: payload, databasePath: observation.databasePath,
+                                                             deadline: bounded)
+                }
+                diagnostic.record(.revalidation)
+                let name = try observation.pendingImageName(deadline: bounded)
+                if let name, try MessagesAttachmentImagePress.needsNeighbors(name: name, driver: driver, deadline: bounded) {
+                    // Only a missing flanking message may defer to URL selection.
+                    // Never switch routes after starting the button operation.
+                    let evidence: MessagesAttachmentImageIdentity?
+                    do {
+                        guard let captured = try imageIdentity(), captured.name == name else {
+                            throw MessagesAXNavigationError.targetDrift
+                        }
+                        evidence = captured
+                    } catch MessagesAttachmentImageIdentity.Failure.noNeighbor {
+                        evidence = nil
+                    }
+                    if let identity = evidence {
+                        let image = MessagesAttachmentImagePress(driver: driver, identity: identity)
+                        try image.perform(deadline: bounded, diagnostic: diagnostic) {
+                            guard try imageIdentity() == identity else { return false }
+                            return try observe(bounded).pressOutcome == .pending
+                        }
+                        return
+                    }
+                }
                 let titles = try diagnostic.at(.titles) {
                     let resolved = try MessagesReactionActionTitleResolver.canonicalize(driver.reactActionTitles(deadline: bounded))
                     guard !resolved.isEmpty else { throw MessagesAXNavigationError.unknownAXValue }
@@ -163,7 +199,16 @@ private struct MessagesAttachmentRetrievalWorkerOperation: WorkerOperation, @unc
                     }
                 })
                 try press.perform(messageGUID: payload.messageGUID, nativePartIndex: payload.nativePartIndex,
-                    nativePartGUID: payload.nativePartGUID, deadline: bounded, diagnostic: diagnostic, validateTarget: { try observe(bounded).pressOutcome })
+                    nativePartGUID: payload.nativePartGUID, deadline: bounded, diagnostic: diagnostic,
+                    expectedImageName: name, validateTarget: {
+                        let status = try observe(bounded).pressOutcome
+                        if status == .pending || status == .missing {
+                            guard try observation.pendingImageName(deadline: bounded) == name else {
+                                throw MessagesAXNavigationError.targetDrift
+                            }
+                        }
+                        return status
+                    })
             }, diagnostic: diagnostic)
             return try sequence.run(expected: initial.membership, deadline: deadline)
         } catch MessagesAttachmentObservation.Failure.membershipDrift {

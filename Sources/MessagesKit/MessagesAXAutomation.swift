@@ -241,11 +241,18 @@ enum MessagesCustomEmojiChooserKey: Equatable {
 }
 
 protocol MessagesReactionAXDriving: MessagesAXProcessDriving {
+    func runningMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess?
     func reactActionTitles(deadline: WorkerDeadline) throws -> [String]
     func customEmojiSearchPlan(for emoji: String, deadline: WorkerDeadline) throws -> MessagesCustomEmojiSearchPlan
     func pressCustomEmojiChooserKey(_ key: MessagesCustomEmojiChooserKey, process: MessagesAXProcess, deadline: WorkerDeadline) throws
     func detachedCustomEmojiPopover(process: MessagesAXProcess, deadline: WorkerDeadline) throws -> (any MessagesAXElement)?
 }
+extension MessagesReactionAXDriving {
+    func runningMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess? {
+        try canonicalMessagesProcess(deadline: deadline)
+    }
+}
+
 struct MessagesReactionActionTitleResolver {
     var baseTitle: (WorkerDeadline) throws -> String?
     var fullTitle: (WorkerDeadline) throws -> String?
@@ -2001,8 +2008,17 @@ final class LiveMessagesReactionAXDriver: MessagesReactionAXDriving {
     }
 
     func canonicalMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess {
+        guard let process = try runningMessagesProcess(deadline: deadline) else {
+            throw MessagesReactionAXError.targetDrift
+        }
+        return process
+    }
+
+    func runningMessagesProcess(deadline: WorkerDeadline) throws -> MessagesAXProcess? {
         try checkDeadline(deadline)
         let identities = try NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier).map(identity)
+        try checkDeadline(deadline)
+        guard !identities.isEmpty else { return nil }
         let identity = try Self.uniqueIdentity(identities)
         try checkDeadline(deadline)
         return MessagesAXProcess(identity: identity, root: LiveAXElement(element: AXUIElementCreateApplication(identity.pid)))
