@@ -5,8 +5,14 @@ import Foundation
 struct MessagesUndoSend: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "undo-send",
-        abstract: "Inspect one message part with --dry-run. Undo Send execution is unavailable.",
-        discussion: "Requires --dry-run and exact conversation, message, and native part selectors. Undo Send execution is unavailable."
+        abstract: "Inspect a message part or undo a recent, own, single-part text iMessage.",
+        discussion: """
+        Specify the exact conversation, message and native part. Use --dry-run to check stored eligibility only.
+        Use --execute within two minutes on unedited plain text at part 0. Requires English Messages, Accessibility,
+        one main window and no draft. Leave Messages untouched during the operation. The separate window and
+        visible text cannot prove message identity. A UI change can retract the wrong message. Check the saved
+        result and automation status on failure. Never retry an uncertain action.
+        """
     )
 
     @OptionGroup var global: GlobalOptions
@@ -18,15 +24,17 @@ struct MessagesUndoSend: ParsableCommand {
         let native_part: Int
         let part_kind: String
         let stored_eligible = true
-        let dry_run = true
-        let executed = false
-        let execution_available = false
+        let execution_available: Bool
+        let operation_id: UUID?
+        let verification: String?
+        let executed: Bool
+        let dry_run: Bool
 
-        fileprivate let sandboxActive: Bool
+        let sandboxActive: Bool
 
         private enum CodingKeys: String, CodingKey {
             case chat_rowid, message_rowid, native_part, part_kind
-            case stored_eligible, dry_run, executed, execution_available
+            case stored_eligible, dry_run, executed, execution_available, operation_id, verification
         }
     }
 
@@ -34,7 +42,7 @@ struct MessagesUndoSend: ParsableCommand {
                  now: () -> Date = Date.init) throws -> Output {
         guard global.dryRun else {
             throw AppleError.validation(
-                "Undo Send execution is unavailable. Pass --dry-run to inspect stored eligibility."
+                "Pass --dry-run to inspect stored eligibility or --execute to attempt Undo Send."
             )
         }
 
@@ -47,6 +55,8 @@ struct MessagesUndoSend: ParsableCommand {
             message_rowid: identity.messageRowid,
             native_part: snapshot.part.selectedPart.index,
             part_kind: snapshot.selectedAttachment == nil ? "text" : "attachment",
+            execution_available: (try? MessagesUndoSendRestrictions.check(snapshot)) != nil,
+            operation_id: nil, verification: nil, executed: false, dry_run: true,
             sandboxActive: gate.sandboxActive
         )
     }
@@ -56,15 +66,20 @@ struct MessagesUndoSend: ParsableCommand {
     }
 
     func run(dependencies: MessagesCommandDependencies, databasePath: String,
-             now: () -> Date = Date.init) throws {
+             now: @escaping () -> Date = Date.init) throws {
         try runGuarded(tool: tool) {
+            if global.execute && !global.dryRun {
+                let result = try execute(dependencies: dependencies, databasePath: databasePath, now: now)
+                try emitWrite(global, result, sandboxActive: result.sandboxActive) { result.verification ?? "" }
+                return
+            }
             let result = try inspect(
                 dependencies: dependencies, databasePath: databasePath, now: now
             )
             try emitWrite(global, result, sandboxActive: result.sandboxActive) {
                 """
                 [dry-run] Chat \(result.chat_rowid), message \(result.message_rowid), native part \(result.native_part) (\(result.part_kind)).
-                Stored eligibility satisfied. Execution unavailable. No action performed.
+                Stored eligibility satisfied. \(result.execution_available ? "UI verification still required." : "Execution unavailable.") No action performed.
                 """
             }
         }

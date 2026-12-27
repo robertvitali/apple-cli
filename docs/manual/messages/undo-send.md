@@ -1,6 +1,6 @@
 # apple messages undo-send
 
-Inspect one message part with --dry-run. Undo Send execution is unavailable.
+Inspect a message part or undo a recent, own, single-part text iMessage.
 
 ## Synopsis
 
@@ -10,9 +10,11 @@ apple messages undo-send [flags]
 
 ## Description
 
-Pass `--dry-run`, one of `--chat-rowid` or `--chat-guid`, one of `--message-rowid` or `--message-guid`, and the native `--part-index` from `apple messages get`. This command inspects stored evidence only. It cannot retract messages. The inherited `--execute` option cannot enable execution. Without `--dry-run` the command refuses the request, and supplying both flags still performs only inspection.
+Choose a conversation with `--chat-rowid` or `--chat-guid`, a message with `--message-rowid` or `--message-guid`, and the native `--part-index` from `apple messages get`. Pass `--dry-run` for stored eligibility only. It takes precedence over `--execute`. The preview checks ownership, service, membership, delivery state and a conservative two-minute window. The `execution_available` field describes content support only. Duplicate text and UI checks run on execution.
 
-A successful inspection returns `chat_rowid`, `message_rowid`, `native_part`, `part_kind` (text or attachment), `stored_eligible: true`, `dry_run: true`, `executed: false` and `execution_available: false`. It checks ownership, iMessage delivery state, membership and a conservative two-minute time limit. It cannot tell whether Messages will offer Undo Send. An expired, ambiguous or unverifiable target returns an error.
+Use `--execute` only for your own unedited, single-part plain text iMessage at index zero (up to 2,048 UTF-8 bytes). Attachments, subjects and multipart messages remain inspection-only. Open one English Messages window, enable Accessibility and leave the draft empty. Navigation can mark a conversation read. The CLI checks the selected conversation and the same unique bubble in a separate window before invoking Undo Send once. Leave Messages untouched. A focus or selection change can retract the wrong message because the UI does not expose the message ID.
+
+Success includes `operation_id` and `verification` after the worker and CLI check the saved retraction and recent outgoing messages. Recipients may still have copies. If the action is unverified, inspect the conversation, any remaining window and `apple messages automation status`. Never repeat an uncertain action.
 
 ## Options
 

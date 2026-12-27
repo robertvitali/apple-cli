@@ -36,7 +36,7 @@ apple messages
 - [`resolve-group`](./resolve-group.md) — Identify an iMessage group by saved GUID, group name, or participant roster.
 - [`search`](./search.md) — Search messages: fuzzy (WRatio) + threshold + time window (or contains/exact).
 - [`send`](./send.md) — Send an iMessage/SMS (sends on call; --dry-run previews).
-- [`undo-send`](./undo-send.md) — Inspect one message part with --dry-run. Undo Send execution is unavailable.
+- [`undo-send`](./undo-send.md) — Inspect a message part or undo a recent, own, single-part text iMessage.
 - [`watch`](./watch.md) — Observe Messages changes as newline-delimited JSON and resume from a saved cursor.
 
 ## Inherited options

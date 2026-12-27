@@ -126,17 +126,24 @@ struct MessagesEditEditorOwnership {
         guard try navigator.uniqueRootWindow(process: process, deadline: deadline).sameIdentity(as: window) else {
             throw MessagesAXNavigationError.targetDrift
         }
-        let requireClosed = closureInspector(after: token, window: window, transcript: expectedTranscript, deadline: deadline)
-        let unsafe = try collectCheckingDraftAttachments(window: window, expectedTranscript: expectedTranscript,
-                                                       deadline: deadline, nestedInspection: requireClosed) { node, role, identifier, transcript in
-            try isEditorOrDraft(node, role: role, identifier: identifier, window: window, transcript: transcript, after: token, deadline: deadline)
-        }
-        guard unsafe.isEmpty else { throw MessagesAXNavigationError.targetDrift }
+        try requireNoDraft(window: window, deadline: deadline, expectedTranscript: expectedTranscript, after: token)
         try navigator.checkProcess(process, deadline: deadline)
         guard try navigator.uniqueRootWindow(process: process, deadline: deadline).sameIdentity(as: window) else {
             throw MessagesAXNavigationError.targetDrift
         }
         try checkMessagesAXDeadline(deadline)
+    }
+
+    /// For multi-window callers. The caller separately proves process and window ownership.
+    func requireNoDraft(window: any MessagesAXElement, deadline: WorkerDeadline,
+                        expectedTranscript: (any MessagesAXElement)? = nil, after token: Token? = nil,
+                        graph: MessagesAXNavigator.ChildGraph = .init()) throws {
+        let requireClosed = closureInspector(after: token, window: window, transcript: expectedTranscript, deadline: deadline)
+        let unsafe = try collectCheckingDraftAttachments(window: window, expectedTranscript: expectedTranscript,
+                                                       deadline: deadline, graph: graph, nestedInspection: requireClosed) { node, role, identifier, transcript in
+            try isEditorOrDraft(node, role: role, identifier: identifier, window: window, transcript: transcript, after: token, deadline: deadline)
+        }
+        guard unsafe.isEmpty else { throw MessagesAXNavigationError.targetDrift }
     }
 
     private func closureInspector(after token: Token?, window: any MessagesAXElement,
@@ -181,6 +188,7 @@ struct MessagesEditEditorOwnership {
     /// Attachment checks follow that scan so they do not re-read the whole window.
     private func collectCheckingDraftAttachments(
         window: any MessagesAXElement, expectedTranscript: (any MessagesAXElement)?, deadline: WorkerDeadline,
+        graph: MessagesAXNavigator.ChildGraph = .init(),
         inspectEdge: ((any MessagesAXElement, any MessagesAXElement) throws -> Void)? = nil,
         nestedInspection: MessagesAXNavigator.InspectNode? = nil,
         onReadFailure: ((MessagesAXNavigator.TraversalRead) -> Void)? = nil,
@@ -188,7 +196,6 @@ struct MessagesEditEditorOwnership {
     ) throws -> [any MessagesAXElement] {
         var transcripts: [any MessagesAXElement] = []
         var emptyComposers: [any MessagesAXElement] = []
-        let graph = MessagesAXNavigator.ChildGraph()
         var matches = try navigator.collect(from: window, window: window,
             traversalPolicy: .childrenOnly, graph: graph, deadline: deadline, inspectChildEdge: inspectEdge, onReadFailure: onReadFailure) { node, role, identifier in
             if (role == "AXGroup" || role == "AXCollection") && identifier == "TranscriptCollectionView" {

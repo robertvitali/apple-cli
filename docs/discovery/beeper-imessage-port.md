@@ -524,14 +524,21 @@ support or live reliability.
    and persisted content/history verification.
 10. Undo Send is explicitly named and requires own-message and time/eligibility
     checks plus observed unsend state. It is never described as delete-for-me.
-    Only inspection is available. Use `apple messages undo-send --dry-run`
-    with a chat and message (each by GUID or ROWID) and the native
-    `--part-index` from `messages get`. A positive result reports
-    `stored_eligible: true`, `execution_available: false` and `executed: false`.
-    The command checks the stored message within a conservative two-minute
-    window. It cannot confirm that Messages offers Undo Send. Execution requires
-    an interface that keeps the exact conversation, message and part bound
-    through dispatch. A menu selection can change before Messages acts.
+    Use `apple messages undo-send --dry-run` with one chat and message
+    (each by GUID or ROWID) and the native `--part-index` from `messages get`.
+    Stored eligibility covers text and attachments. Execution requires
+    `--execute`, one unedited plain text part at index zero, a unique recent
+    outgoing body and a conservative two-minute window. With no sidebar
+    selection the CLI uses the focused conversation’s File menu command.
+    It never chooses a chat by recency or title alone. An isolated window
+    must match the original title and bubble, contain one transcript, have
+    no sidebar or draft, and offer Undo Send. The worker rechecks the saved
+    target and both windows, then invokes that bubble's action once.
+    Accessibility cannot prove a GUID at dispatch. Changing selection or
+    focus can still retract a different message. A saved retraction and
+    unchanged recent outgoing evidence cannot rule out every other effect.
+    On uncertainty inspect automation status and the conversation. Never
+    automatically retry. Recipients can retain copies.
 11. Read/unread and mute/unmute verify final state. History reads do not drive AX
     or silently mark a conversation read.
 12. DM/group creation previews resolved recipients and initial content; upstream

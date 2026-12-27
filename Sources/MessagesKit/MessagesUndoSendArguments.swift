@@ -2,7 +2,7 @@ import ArgumentParser
 import AppleKit
 import Foundation
 
-/// Resolve a preview only. Stored eligibility never grants permission to retract.
+/// Resolve stored evidence. This alone never grants permission to retract.
 struct MessagesUndoSendArguments: ParsableArguments {
     @Option(name: .long) var chatRowid: Int64?
     @Option(name: .long) var chatGuid: String?

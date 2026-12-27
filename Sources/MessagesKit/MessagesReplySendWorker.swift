@@ -319,6 +319,7 @@ struct MessagesWorkerRegistry: WorkerOperationRegistry, @unchecked Sendable {
     private let reply: MessagesReplySendWorkerRegistry
     private let attachment = MessagesAttachmentRetrievalWorkerRegistry()
     private let edit = MessagesEditWorkerRegistry()
+    private let undoSend = MessagesUndoSendWorkerRegistry()
 
     init(reactionDriver: any MessagesReactionAXDriving = LiveMessagesReactionAXDriver(),
          replyDriver: any MessagesReplyComposerAXDriving = LiveMessagesReplyComposerAXDriver()) {
@@ -327,7 +328,8 @@ struct MessagesWorkerRegistry: WorkerOperationRegistry, @unchecked Sendable {
     }
 
     func operation(for command: WorkerCommand) -> (any WorkerOperation)? {
-        reaction.operation(for: command) ?? reply.operation(for: command) ?? attachment.operation(for: command) ?? edit.operation(for: command)
+        if command.name == "messages.undo-send" { return undoSend.operation(for: command) }
+        return reaction.operation(for: command) ?? reply.operation(for: command) ?? attachment.operation(for: command) ?? edit.operation(for: command)
             ?? MessagesConversationWorker.operation(for: command)
     }
 }
