@@ -73,7 +73,8 @@ public final class SQLiteReadTransaction {
     private var reading = false
     private var checkingCancellation = false
     private var rowCount = 0
-    private var byteCount = 0
+    /// Bytes charged for result values across queries on this snapshot.
+    package private(set) var byteCount = 0
     private var remainingFullScanSteps: Int32?
     private var scanStatement: OpaquePointer?
     private var interruption: Failure?
@@ -339,6 +340,21 @@ public final class SQLiteReadTransaction {
         try forEachRow(sql, binds, trailingBlob: nil, consume)
     }
 
+    /// Reduce owned column values as they arrive. Accumulation is provisional until the
+    /// complete row passes all reader checks. Keep externally visible work in consume.
+    package func forEachRow<State>(
+        _ sql: String, _ binds: [String], starting: () -> State,
+        accumulate: (inout State, String, SQLiteReader.Row.Value) throws -> Void,
+        _ consume: (State) throws -> Void
+    ) throws {
+        try withReading { db in
+            try readRows(sql, binds, on: db, starting: starting, accumulate: accumulate) { state in
+                try checkpoint()
+                try consume(state)
+            }
+        }
+    }
+
     /// Preserve the stored byte identity of a final binary lookup key.
     package func forEachRow(
         _ sql: String, _ binds: [String], trailingBlob: Data?,
@@ -430,6 +446,15 @@ public final class SQLiteReadTransaction {
         _ sql: String, _ binds: [String], trailingBlob: Data? = nil, on db: OpaquePointer,
         _ consume: (SQLiteReader.Row) throws -> Void
     ) throws {
+        try readRows(sql, binds, trailingBlob: trailingBlob, on: db, starting: { [String: SQLiteReader.Row.Value]() },
+                     accumulate: { $0[$1] = $2 }) { try consume(SQLiteReader.Row(values: $0)) }
+    }
+
+    private func readRows<State>(
+        _ sql: String, _ binds: [String], trailingBlob: Data? = nil, on db: OpaquePointer, starting: () -> State,
+        accumulate: (inout State, String, SQLiteReader.Row.Value) throws -> Void,
+        _ consume: (State) throws -> Void
+    ) throws {
         guard !sql.utf8.contains(0), sql.utf8.count <= 65_536 else { throw Failure.invalidQuery }
         let blobBytes = trailingBlob?.count ?? 0
         let parameterCount = binds.count + (trailingBlob == nil ? 0 : 1)
@@ -485,7 +510,7 @@ public final class SQLiteReadTransaction {
             }
             guard rowCount < limits.rows else { throw Failure.rowLimit }
             rowCount += 1
-            var values: [String: SQLiteReader.Row.Value] = [:]
+            var state = starting()
             for column in 0..<columns {
                 try checkpoint()
                 let type = sqlite3_column_type(statement, column)
@@ -504,10 +529,10 @@ public final class SQLiteReadTransaction {
                 guard count <= limits.valueBytes else { throw Failure.valueLimit }
                 guard count <= limits.bytes - byteCount else { throw Failure.byteLimit }
                 byteCount += count
-                let name = names[Int(column)]
+                let value: SQLiteReader.Row.Value
                 switch type {
-                case SQLITE_INTEGER: values[name] = .integer(sqlite3_column_int64(statement, column))
-                case SQLITE_FLOAT: values[name] = .real(sqlite3_column_double(statement, column))
+                case SQLITE_INTEGER: value = .integer(sqlite3_column_int64(statement, column))
+                case SQLITE_FLOAT: value = .real(sqlite3_column_double(statement, column))
                 case SQLITE_TEXT:
                     guard let pointer = sqlite3_column_text(statement, column) else {
                         throw Failure.database(SQLITE_NOMEM)
@@ -517,16 +542,17 @@ public final class SQLiteReadTransaction {
                     guard !transcode(bytes.makeIterator(), from: UTF8.self, to: UTF8.self,
                                      stoppingOnError: true, into: { _ in }) else { throw Failure.invalidText }
                     let text = String(decoding: bytes, as: UTF8.self)
-                    values[name] = .text(text)
+                    value = .text(text)
                 case SQLITE_BLOB:
-                    if count == 0 { values[name] = .blob(Data()) }
+                    if count == 0 { value = .blob(Data()) }
                     else if let pointer = sqlite3_column_blob(statement, column) {
-                        values[name] = .blob(Data(bytes: pointer, count: count))
+                        value = .blob(Data(bytes: pointer, count: count))
                     } else { throw Failure.database(SQLITE_NOMEM) }
-                default: values[name] = .null
+                default: value = .null
                 }
+                try accumulate(&state, names[Int(column)], value)
             }
-            try consume(SQLiteReader.Row(values: values))
+            try consume(state)
             try checkpoint()
         }
     }

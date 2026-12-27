@@ -37,7 +37,7 @@ enum MessageEventAttachmentSource {
             if field == .totalBytes {
                 select.append("CASE WHEN typeof(\(column))='integer' THEN \(column) END AS \(name)_v")
             } else {
-                let bound = field == .guid ? " AND length(CAST(a.guid AS BLOB))<=1024" : ""
+                let bound = field == .guid ? " AND length(CAST(a.guid AS BLOB))<=1024 * length(\(EventSourceTextEncoding.probe))" : ""
                 select.append("CASE WHEN typeof(\(column))='text'\(bound) THEN CAST(\(column) AS BLOB) END AS \(name)_v")
             }
         }
@@ -67,7 +67,7 @@ enum MessageEventAttachmentSource {
         }
     }
 
-    private static func observation(_ field: Field, row: SQLiteReader.Row) throws -> Observation {
+    private static func observation(_ field: Field, row: SQLiteReader.Row, encoding: EventSourceTextEncoding) throws -> Observation {
         let name = field.rawValue
         switch field {
         case .transferState:
@@ -88,7 +88,7 @@ enum MessageEventAttachmentSource {
         let value = row.values[name + "_v"]
         if field == .guid {
             // Validate the stored bytes before decoding can consume a leading UTF-8 BOM.
-            guard type == "text", case .blob(let bytes)? = value,
+            guard type == "text", case .blob(let raw)? = value, let bytes = try encoding.eventBytes(raw),
                   (try? MessageEventGUID(storedBytes: bytes)) != nil else { throw Failure.identity }
             return Observation("available", bytes)
         }
@@ -98,7 +98,8 @@ enum MessageEventAttachmentSource {
         }
         guard type == "text" else { return Observation("wrong-type") }
         guard case .blob(let bytes)? = value else { throw Failure.field }
-        return bytes.isValidEventSourceUTF8 ? Observation("available", bytes) : Observation("malformed")
+        guard let valid = try encoding.validatedEventBytes(bytes) else { return Observation("malformed") }
+        return Observation("available", valid)
     }
 
     private struct Leaf {
@@ -108,16 +109,16 @@ enum MessageEventAttachmentSource {
         let firstUnavailable: Int
         let status: String
 
-        init(id: Int64, row: SQLiteReader.Row) throws {
+        init(id: Int64, row: SQLiteReader.Row, encoding: EventSourceTextEncoding) throws {
             rowID = id
-            let identifier = try observation(.guid, row: row)
+            let identifier = try observation(.guid, row: row, encoding: encoding)
             guid = identifier.status == "available" ? identifier.bytes : nil
             var hash = SHA256()
             if guid == nil { hash.update(data: integerBytes(id)) }
             var priority = Field.allCases.count
             var availability = "available"
             for (index, field) in Field.allCases.enumerated() {
-                let value = field == .guid ? identifier : try observation(field, row: row)
+                let value = field == .guid ? identifier : try observation(field, row: row, encoding: encoding)
                 value.update(&hash)
                 if availability == "available" && value.status != "available" {
                     priority = index
@@ -179,7 +180,7 @@ enum MessageEventAttachmentSource {
             guard total < remaining else { throw MessageEventCaptureLimit.attachmentAssociations }
             guard leaves.count < 1_024 else { throw MessageEventCaptureLimit.attachmentsPerMembership }
             guard ids.insert(id).inserted else { throw Failure.duplicate }
-            let leaf = try Leaf(id: id, row: row)
+            let leaf = try Leaf(id: id, row: row, encoding: pass.encoding)
             guidBytes += leaf.guid?.count ?? 0
             guard guidBytes <= 65_536 else { throw MessageEventCaptureLimit.attachmentGUIDBytes }
             leaves.append(leaf)

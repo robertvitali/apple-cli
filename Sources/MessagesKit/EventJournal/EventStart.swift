@@ -30,6 +30,7 @@ enum Start {
       if let assigned, !(error is RecordWriterError) {
         let reason: String
         switch error {
+        case let failure as MessageEventMemoryBudget.Failure: reason = failure.rawValue
         case let limit as MessageEventCaptureLimit: reason = limit.rawValue
         case let failure as InitialCaptureFailure: reason = failure.rawValue
         case let failure as MessageEventJournalSchema.IntegrityBudgetFailure:
@@ -39,7 +40,7 @@ enum Start {
         case MessageEventCatalogBudget.Failure.workLimit: reason = "catalog-validation-capacity"
         case MessageEventCatalogBudget.Failure.deadline: reason = "deadline"
         case Failure.cap: reason = "capacity"
-        case ReadFailure.deadline: reason = "deadline"
+        case ReadFailure.deadline, SQLiteReadTransaction.Failure.deadline: reason = "deadline"
         default: reason = "initializationFailed"
         }
         throw StreamInitializationFailure(id: assigned, reason: reason)
@@ -52,7 +53,9 @@ enum Start {
     deadline: ContinuousClock.Instant?, then: Follow, assigned: (UUID?) -> Void
   ) throws {
     let deadlineLimit = ContinuousClock.now.advanced(by: .seconds(30))
-    let clock = ReplayClock(until: min(deadline ?? deadlineLimit, deadlineLimit))
+    let memory = MessageEventMemoryBudget()
+    try memory.check()
+    let clock = ReplayClock(until: min(deadline ?? deadlineLimit, deadlineLimit), memory: memory)
     try clock.check()
     let writer = try RecordWriter(borrowing: output)
     let consumer = try MessageEventPollWait(output: output)
@@ -66,6 +69,7 @@ enum Start {
       try qualifySource(db, schema, scoped: filter.conversations != nil)
     }
     try clock.check()
+    try memory.check()
     try anchor.verify()
     try consumer.checkConnection()
     let stream = try ExistingEventJournalLease.provision(
@@ -99,6 +103,7 @@ enum Start {
     guard state.head == 0, state.events == 0, state.generation == 1 else { throw Bad.store }
     try lease.validate()
     try clock.check()
+    try memory.check()
     let frame = MessageEventWatchControl.started(cursor)
     try writer.writeRecord(
       Output.encodeCompactSuccess(tool: "messages", data: frame),

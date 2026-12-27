@@ -47,6 +47,58 @@ struct MessageEventMessageSourceTests {
         }
     }
 
+    @Test(arguments: [EventSourceTextEncoding.utf16LittleEndian, .utf16BigEndian])
+    func utf16SourceChecksTheCompleteValueAtTheCanonicalLimit(_ encoding: EventSourceTextEncoding) throws {
+        let limit = 8 << 20
+        let text = String(repeating: "猫", count: limit / 3) + "ab"
+        let units = text.utf16.map { encoding == .utf16LittleEndian ? $0.littleEndian : $0.bigEndian }
+        var stored = units.withUnsafeBytes { Data($0) }
+        #expect(try encoding.eventBytes(stored) == Data(text.utf8))
+        func appendUnit(_ unit: UInt16) {
+            let ordered = encoding == .utf16LittleEndian ? unit.littleEndian : unit.bigEndian
+            withUnsafeBytes(of: ordered) { stored.append(contentsOf: $0) }
+        }
+        appendUnit(0x61)
+        #expect(throws: SQLiteReadTransaction.Failure.valueLimit) { try encoding.eventBytes(stored) }
+        appendUnit(0xd800)
+        #expect(try encoding.eventBytes(stored) == nil)
+    }
+
+    @Test(arguments: [EventSourceTextEncoding.utf16LittleEndian, .utf16BigEndian])
+    func utf16ObservationsPreserveExactTextAndDistinguishMalformedBytes(_ encoding: EventSourceTextEncoding) throws {
+        func stored(_ units: [UInt16]) -> Data {
+            let ordered = units.map { encoding == .utf16LittleEndian ? $0.littleEndian : $0.bigEndian }
+            return ordered.withUnsafeBytes { Data($0) }
+        }
+        let text = "\u{feff}e\u{301}🐈\u{0}"
+        let valid = try Source.Observation(.text, kind: "text", value: .blob(stored(Array(text.utf16))), encoding: encoding)
+        #expect(valid.status == .available)
+        #expect(valid.bytes == Data(text.utf8))
+        for raw in [Data([0x61]), stored([0xd800]), stored([0xdfff])] {
+            let invalid = try Source.Observation(.text, kind: "text", value: .blob(raw), encoding: encoding)
+            #expect(invalid.status == .malformed)
+            #expect(invalid.bytes == Data(SHA256.hash(data: raw)))
+            let archive = try Source.Observation(.attributedBody, kind: "blob", value: .blob(raw), encoding: encoding)
+            #expect(archive.status == .available && archive.bytes == raw)
+        }
+    }
+
+    @Test(arguments: [EventSourceTextEncoding.utf16LittleEndian, .utf16BigEndian])
+    func utf16ChunkBoundariesPreserveScalarPairsAndByteOrderMarks(_ encoding: EventSourceTextEncoding) throws {
+        let prefix = Array(repeating: UInt16(0x61), count: 16_383)
+        func bytes(_ units: [UInt16]) -> Data {
+            let ordered = units.map { encoding == .utf16LittleEndian ? $0.littleEndian : $0.bigEndian }
+            return ordered.withUnsafeBytes { Data($0) }
+        }
+        for suffix: [UInt16] in [[0xd83d, 0xdc08, 0xfeff], [0x62, 0xfeff, 0], [0x62, 0xfffe]] {
+            let units = prefix + suffix
+            #expect(try encoding.eventBytes(bytes(units)) == Data(String(decoding: units, as: UTF16.self).utf8))
+        }
+        for suffix: [UInt16] in [[0xd83d, 0x61], [0x62, 0xdc08], [0xd83d]] {
+            #expect(try encoding.eventBytes(bytes(prefix + suffix)) == nil)
+        }
+    }
+
     @Test func capturedFieldsPreserveV1OrderTypesAndRawBytes() throws {
         #expect(Source.Field.allCases.map(\.rawValue) == [
             "text","attributedBody","thread_originator_guid","thread_originator_part","message_summary_info",

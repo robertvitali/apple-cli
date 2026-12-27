@@ -740,6 +740,12 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `apple messages watch` captures changes in UTF-16 stores and processes the four
+  message content fields one at a time. It flushes journal pages during large updates,
+  which can increase disk reads and briefly block other journal readers.
+  The watcher stops on excess process memory and reports the stream ID when
+  baseline validation times out after stream assignment.
+
 - `messages edit` rechecks closure when the last editor field’s container
   detaches after confirmation. The CLI never repeats the edit.
 - `messages edit` recognizes read-only text and images in historical link

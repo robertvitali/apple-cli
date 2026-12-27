@@ -22,6 +22,47 @@ struct SQLiteReadTransactionTests {
         return (url, handle)
     }
 
+    @Test(arguments: [1, 3])
+    func reducingColumnsChecksCancellationBeforePublishingARow(cancelAfter: Int) throws {
+        let (url, writer) = try database()
+        defer { sqlite3_close(writer) }
+        var visited: [String] = []
+        var delivered = 0
+        #expect(throws: Failure.cancelled) {
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: generous,
+                                                        isCancelled: { visited.count == cancelAfter }) { db in
+                try db.forEachRow("SELECT 1 AS a,2 AS b,3 AS c", [], starting: { 0 },
+                                  accumulate: { count, name, _ in
+                    visited.append(name)
+                    count += 1
+                }) { _ in delivered += 1 }
+            }
+        }
+        #expect(visited == Array(["a", "b", "c"].prefix(cancelAfter)))
+        #expect(delivered == 0)
+    }
+
+    @Test func reducingColumnsChargesDiscardedValuesAcrossReads() throws {
+        let (url, writer) = try database()
+        defer { sqlite3_close(writer) }
+        let limits = SQLiteReadTransaction.Limits(timeout: 5, rows: 100, bytes: 1_041, valueBytes: 1_024)
+        var columns: [String] = []
+        var delivered: [[String]] = []
+        #expect(throws: Failure.byteLimit) {
+            try SQLiteReader.withBoundedReadTransaction(path: url.path, limits: limits) { db in
+                try db.forEachRow("SELECT value AS a FROM sample", [], starting: { [String]() },
+                                  accumulate: { names, name, _ in names.append(name) }) { delivered.append($0) }
+                try db.forEachRow("SELECT zeroblob(1024) AS b,2 AS c", [], starting: { 0 },
+                                  accumulate: { count, name, _ in
+                    columns.append(name)
+                    count += 1
+                }) { _ in Issue.record("over-budget row was published") }
+            }
+        }
+        #expect(delivered == [["a"], ["a"]])
+        #expect(columns == ["b"])
+    }
+
     @Test(arguments: [512, 4096, 65_536])
     func pageCacheTargetUsesTheSourcePageSizeAndPreservesSmallerSettings(pageSize: Int) throws {
         var raw: OpaquePointer?

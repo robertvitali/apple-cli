@@ -53,6 +53,15 @@ struct MessageEventSourceSchemaTests {
         #expect(throws: Schema.Failure.invalidSourceSchema) { try schema(path) }
     }
 
+    @Test(arguments: ["UTF-16le", "UTF-16be"])
+    func wideCatalogUsesTheSameCanonicalBudgetInUTF16(encoding: String) throws {
+        let label = String(repeating: "x", count: 30_000)
+        let ddl = (0..<54).map { "CREATE VIEW v\($0) AS SELECT '\(label)'" }.joined(separator: ";")
+        let utf8 = try schema(fixture(ddl))
+        let utf16 = try schema(fixture("PRAGMA encoding='\(encoding)';" + ddl))
+        #expect(utf16.digest == utf8.digest)
+    }
+
     @Test func catalogBudgetChargesAllFramedBytes() throws {
         let text = String(repeating: "x", count: 31_000)
         let ddl = (0..<70).map { "CREATE VIEW v\($0) AS SELECT '\(text)'" }.joined(separator: ";")

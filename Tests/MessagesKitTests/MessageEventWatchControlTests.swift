@@ -55,6 +55,14 @@ struct MessageEventWatchControlTests {
         #expect(throws: MessageEventCursorFailure.aheadOfHead) { try fields(.resumed(after: cursor(3), head: 2, oldest: 1)) }
     }
 
+    @Test func schemaOneCaptureLimitNamesStayCompatible() {
+        #expect(Set(MessageEventCaptureLimit.allCases.map(\.rawValue)) == [
+            "rowLimit", "byteLimit", "valueLimit", "journalCapacity", "schemaCapacity",
+            "sourceScanSteps", "memberships", "captureEvents", "captureEventBytes",
+            "attachmentAssociations", "attachmentsPerMembership", "attachmentGUIDBytes"
+        ])
+    }
+
     @Test(arguments: MessageEventCaptureLimit.allCases)
     func capacityControlNamesOnlyTheObservedLimit(_ limit: MessageEventCaptureLimit) throws {
         let position = try cursor(19)

@@ -11,9 +11,18 @@ enum ReadFailure: Error { case deadline, replaced, changed, page }
 final class ReplayClock {
   var interrupted = false
   let end: ContinuousClock.Instant
-  init(milliseconds: Int) { end = .now.advanced(by: .milliseconds(milliseconds)) }
-  init(until deadline: ContinuousClock.Instant) { end = deadline }
-  func check() throws { if ContinuousClock.now >= end { throw ReadFailure.deadline } }
+  let memory: MessageEventMemoryBudget?
+  convenience init(milliseconds: Int, memory: MessageEventMemoryBudget? = nil) {
+    self.init(until: .now.advanced(by: .milliseconds(milliseconds)), memory: memory)
+  }
+  init(until deadline: ContinuousClock.Instant, memory: MessageEventMemoryBudget? = nil) {
+    self.memory = memory
+    end = deadline
+  }
+  func check() throws {
+    if ContinuousClock.now >= end { throw ReadFailure.deadline }
+    try memory?.checkpoint()
+  }
 }
 
 func sql(_ db: OpaquePointer, _ text: String) throws {
@@ -65,7 +74,7 @@ func syncBeforeReplay(
 ) throws -> StateWitness {
   try clock.check()
   try lease.validate()
-  let gate = try Journal(path, clock.end, lease, recovering: true)
+  let gate = try Journal(path, clock.end, lease, recovering: true, memory: clock.memory)
   try gate.begin()
   guard let witness = gate.before, gate.meta.initialized else { throw Bad.store }
   var lostPosition: MessageEventCursorFailure?
@@ -88,11 +97,13 @@ enum Replay {
     registry: MessageEventWatchRegistry, cursor: MessageEventCursor,
     mode: MessageEventDelivery.Mode, output: Int32,
     milliseconds limit: Int, lease: RecoveryLease,
+    memory: MessageEventMemoryBudget = .init(),
     onValidated: ((Int64, Int64?) throws -> Void)? = nil
   ) throws -> Int64 {
     defer { withExtendedLifetime(lease) {} }
     let path = registry.journal(cursor.stream)
-    let clock = ReplayClock(milliseconds: limit)
+    try memory.check()
+    let clock = ReplayClock(milliseconds: limit, memory: memory)
     let writer = try RecordWriter(borrowing: output)
     try MessageEventPollWait(output: output).checkConnection()
     let synced = try syncBeforeReplay(path, lease, cursor, clock)
@@ -139,6 +150,7 @@ enum Replay {
           metadata: meta, checkpoint: clock.check)
         try cursor.validateReplay(
           stream: meta.stream, filter: meta.filter.digest, head: meta.head, oldestRetained: oldest)
+        try memory.check()
         let last = try reader.replay(
           after: cursor.sequence, through: meta.head,
           checkpoint: clock.check, validateLease: lease.validate,
@@ -159,6 +171,7 @@ enum Replay {
             }
           })
         try writer.close()
+        try memory.check()
         return last
       } catch {
         if !(error is RecordWriterError), clock.interrupted { throw ReadFailure.deadline }

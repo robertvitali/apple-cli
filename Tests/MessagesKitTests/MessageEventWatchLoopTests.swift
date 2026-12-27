@@ -85,6 +85,25 @@ struct MessageEventWatchLoopTests {
         #expect(seen == [4])
     }
 
+    @Test func processMemoryStopsAtTheLastCursorWithoutAddingALimitName() throws {
+        let initial = try cursor(2)
+        var seen: [Int64] = []
+        #expect(throws: MessageEventMemoryBudget.Failure.processMemory) {
+            try MessageEventWatchLoop.follow(after: initial, start: .baseline(cost: .zero), interval: .seconds(1),
+                shouldContinue: { seen.isEmpty },
+                capture: { _ in throw MessageEventMemoryBudget.Failure.processMemory },
+                deliver: { _, _, _ in Issue.record("unexpected delivery"); return 0 },
+                emit: { control in
+                    guard case .capacityExceeded(let last, nil) = control else {
+                        Issue.record("unexpected capacity control")
+                        return
+                    }
+                    seen.append(last.sequence)
+                }, wait: { _ in })
+        }
+        #expect(seen == [2])
+    }
+
     @Test func pollDelayIncludesDeliveryWork() throws {
         let initial = try cursor(0)
         var waits: [Duration] = []

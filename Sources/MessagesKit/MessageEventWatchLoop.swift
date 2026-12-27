@@ -49,6 +49,9 @@ enum MessageEventWatchLoop {
             let outcome: Outcome
             do {
                 outcome = try capture(nextCapture)
+            } catch let failure as MessageEventMemoryBudget.Failure {
+                try emit(.capacityExceeded(cursor))
+                throw failure
             } catch let limit as MessageEventCaptureLimit {
                 try emit(.capacityExceeded(cursor, limit: limit))
                 throw limit

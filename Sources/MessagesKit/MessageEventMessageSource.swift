@@ -34,7 +34,8 @@ enum MessageEventMessageSource {
         init(_ row: SQLiteReader.Row, pass: MessageEventConversationLookup.Pass) throws {
             guard case .integer(let chat)? = row.values["c"], chat > 0, row.values["cid"] == .integer(chat),
                   case .integer(let message)? = row.values["m"], message > 0, row.values["mid"] == .integer(message),
-                  case .blob(let cg)? = row.values["cg"], case .blob(let mg)? = row.values["mg"],
+                  case .blob(let storedChat)? = row.values["cg"], case .blob(let storedMessage)? = row.values["mg"],
+                  let cg = try pass.encoding.eventBytes(storedChat), let mg = try pass.encoding.eventBytes(storedMessage),
                   (try? MessageEventGUID(storedBytes: cg)) != nil, (try? MessageEventGUID(storedBytes: mg)) != nil,
                   pass.id == nil ? pass.guid == nil : (pass.id == chat && pass.guid == cg)
             else { throw Failure.invalidMembership }
@@ -54,9 +55,13 @@ enum MessageEventMessageSource {
         let status: Status
         let bytes: Data
 
-        init(_ field: Field, row: SQLiteReader.Row) throws {
+        init(_ field: Field, row: SQLiteReader.Row, encoding: EventSourceTextEncoding = .utf8) throws {
             guard case .text(let kind)? = row.values[field.rawValue + "_t"],
                   let value = row.values[field.rawValue + "_v"] else { throw Failure.invalidProjection }
+            try self.init(field, kind: kind, value: value, encoding: encoding)
+        }
+
+        init(_ field: Field, kind: String, value: SQLiteReader.Row.Value, encoding: EventSourceTextEncoding) throws {
             if kind != field.storage {
                 guard value == .null else { throw Failure.invalidProjection }
                 switch kind {
@@ -72,14 +77,17 @@ enum MessageEventMessageSource {
             case ("integer", .integer(let number)):
                 status = field.isBoolean && number != 0 && number != 1 ? .invalidValue : .available
                 bytes = withUnsafeBytes(of: number.bigEndian) { Data($0) }
-            case ("text", .blob(let data)), ("blob", .blob(let data)):
-                if kind == "text" && !data.isValidEventSourceUTF8 {
+            case ("text", .blob(let data)):
+                if let valid = try encoding.validatedEventBytes(data) {
+                    status = .available
+                    bytes = valid
+                } else {
                     status = .malformed
                     bytes = Data(SHA256.hash(data: data))
-                } else {
-                    status = .available
-                    bytes = data
                 }
+            case ("blob", .blob(let data)):
+                status = .available
+                bytes = data
             default: throw Failure.invalidProjection
             }
         }
@@ -94,7 +102,7 @@ enum MessageEventMessageSource {
             required: ["chat_id", "message_id"], usesRowid: false, unsupported: invalid)
         var select = ["j.chat_id AS c", "j.message_id AS m", "c._rowid_ AS cid", "m._rowid_ AS mid"]
         for (column, alias) in [("c.guid", "cg"), ("m.guid", "mg")] {
-            select.append("CASE WHEN typeof(\(column))='text' AND length(CAST(\(column) AS BLOB)) BETWEEN 1 AND 1024 THEN CAST(\(column) AS BLOB) END AS \(alias)")
+            select.append("CASE WHEN typeof(\(column))='text' AND length(CAST(\(column) AS BLOB)) BETWEEN 1 AND 1024 * length(\(EventSourceTextEncoding.probe)) THEN CAST(\(column) AS BLOB) END AS \(alias)")
         }
         for field in summaryOnly ? [.summary] : Field.allCases {
             let name = field.rawValue

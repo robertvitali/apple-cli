@@ -35,6 +35,7 @@ enum MessageEventConversationLookup {
     struct Pass {
         let id: Int64?
         let guid: Data?
+        var encoding: EventSourceTextEncoding = .utf8
         var bindings: [String] { id.map { [String($0)] } ?? [] }
     }
 
@@ -77,7 +78,8 @@ enum MessageEventConversationLookup {
     }
 
     static func passes(for filter: MessageEventFilter, in db: SQLiteReadTransaction) throws -> [Pass] {
-        guard let members = filter.conversations else { return [Pass(id: nil, guid: nil)] }
+        let encoding = try EventSourceTextEncoding(eventSnapshot: db)
+        guard let members = filter.conversations else { return [Pass(id: nil, guid: nil, encoding: encoding)] }
         try requireIndex(in: db)
         var seen = Set<Int64>()
         var matches: [(id: Int64, guid: Data)] = []
@@ -85,12 +87,13 @@ enum MessageEventConversationLookup {
             var hit: (id: Int64, guid: Data)?
             try db.forEachRow(sql, [member.rawValue]) { row in
                 guard hit == nil, case .integer(let id)? = row.values["cid"], id > 0,
-                      row.values["kind"] == .text("text"), case .blob(let bytes)? = row.values["cg"],
+                      row.values["kind"] == .text("text"), case .blob(let stored)? = row.values["cg"],
+                      let bytes = try encoding.eventBytes(stored),
                       bytes == member.bytes, seen.insert(id).inserted else { throw Failure.invalidMembership }
                 hit = (id, bytes)
             }
             if let hit { matches.append(hit) }
         }
-        return matches.sorted { $0.id < $1.id }.map { Pass(id: $0.id, guid: $0.guid) }
+        return matches.sorted { $0.id < $1.id }.map { Pass(id: $0.id, guid: $0.guid, encoding: encoding) }
     }
 }

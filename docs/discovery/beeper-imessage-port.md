@@ -596,6 +596,27 @@ state, including changes to the stored attachment transfer state. File availabil
 can change without a database update or a watch event. Rescan the full subscribed scope in bounded-memory
 pages, retaining durable comparison state independently of journal retention. Snapshot
 boundaries define each scan; insertion cursors alone cannot detect older-row changes.
+Capture checks each stored value against an 8 MiB limit before decoding it.
+UTF-16 text must also fit 8 MiB when encoded as UTF-8. For example, 4 MiB of
+ASCII characters occupies 8 MiB in UTF-16. One additional character exceeds
+the stored-value limit. The encoding probes and final schema check share the
+capture's read budget with the source rows.
+
+The watcher uses a 256 MiB source read budget per scan, including the schema
+recheck. The source connection checks parsed schema and cache usage during
+setup (128 MiB and 16 MiB respectively). During journal writes, every 256th
+write checks the page cache. Above 8 MiB it attempts a flush. Above 16 MiB
+it waits for a busy reader within the capture deadline. Flushing does not commit.
+
+These limits overlap. SQLite, Swift and output buffers can coexist. On Darwin
+the watcher also samples the process peak resident set at startup, before
+capture commit, during replay and every 256 journal or replay checkpoints.
+A peak above 512 MiB or an unavailable reading stops the watch. This allows
+headroom over the combined large-catalog and wide-row fixture. It is a
+cooperative stop, not an OS allocation ceiling. A stopped capture rolls back
+before commit. A failure after commit leaves the durable batch available for
+replay from the consumer's last saved cursor.
+
 Retention bounds journal disk usage; comparison-state storage scales with subscribed
 scope and must be documented. Do not silently substitute a recent-message window. Reject an
 expired/generation-mismatched cursor with a resynchronization-required error, never

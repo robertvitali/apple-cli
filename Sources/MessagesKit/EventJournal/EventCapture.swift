@@ -5,10 +5,51 @@ import EventJournal
 import Foundation
 import SQLite3
 
+/// A message row can contain four independently bounded, large content values.
+private struct CaptureRow {
+  typealias Field = MessageEventMessageSource.Field
+  static let content: [Field] = [.text, .attributedBody, .threadOriginatorGUID, .threadOriginatorPart]
+  static let remainder = Field.allCases.filter { !content.contains($0) }
+
+  let encoding: EventSourceTextEncoding
+  init(encoding: EventSourceTextEncoding) { self.encoding = encoding }
+
+  var values: [String: SQLiteReader.Row.Value] = [:]
+  private var contentHash = SHA256()
+  private var nextField = 0
+  private(set) var contentStatus = "available"
+
+  mutating func append(_ name: String, _ value: SQLiteReader.Row.Value) throws {
+    if nextField < Self.content.count {
+      let field = Self.content[nextField]
+      if name == field.rawValue + "_v" {
+        guard case .text(let kind)? = values.removeValue(forKey: field.rawValue + "_t") else {
+          throw MessageEventMessageSource.Failure.invalidProjection
+        }
+        let input = try MessageEventMessageSource.Observation(field, kind: kind, value: value, encoding: encoding)
+        let observation = Observation(input.status.rawValue, input.bytes)
+        observation.append(to: &contentHash)
+        if contentStatus == "available" { contentStatus = observation.status }
+        nextField += 1
+        return
+      }
+    }
+    values[name] = value
+  }
+
+  func contentDigest() throws -> Data {
+    guard nextField == Self.content.count else { throw MessageEventMessageSource.Failure.invalidProjection }
+    return Data(contentHash.finalize())
+  }
+}
+
 enum Capture {
   static func run(
     storage: MessageEventWatchStorage, stream: MessageEventStreamID,
-    milliseconds ms: Int, lease: RecoveryLease, mode: MessageEventWatchLoop.CaptureMode
+    milliseconds ms: Int, lease: RecoveryLease, mode: MessageEventWatchLoop.CaptureMode,
+    memory: MessageEventMemoryBudget = .init(),
+    rollback: (Journal) throws -> Void = { try $0.exec("ROLLBACK") },
+    onPageCacheWait: (() -> Void)? = nil
   ) throws -> String {
     guard (1...30000).contains(ms) else { throw Bad.args }
     try storage.checkSource()
@@ -19,12 +60,14 @@ enum Capture {
     guard src != dst else { throw Bad.args }
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(ms))
     let byteLimit = 256 << 20
-    let journal = try Journal(dst, deadline, lease)
+    let journal = try Journal(dst, deadline, lease, memory: memory)
+    journal.onPageCacheWait = onPageCacheWait
     journal.captureMode = mode.rawValue
     var initialAnchor: SourceAnchor?
     var status = "success"
     var associations = 0
     do {
+      try memory.check()
       try journal.begin()
       try lease.validate()
       guard journal.meta.stream == stream else { throw Bad.store }
@@ -38,13 +81,14 @@ enum Capture {
       guard try expected[0].bytes(29) == anchor.value else { throw ContinuityFailure.sourceReset }
       let expectedSchema = try expected[1].bytes(32)
       try anchor.verifyReadReady()
-      let reserve = min(byteLimit / 4, 3 << 20)
+      let minimumRecheckBytes = 3 << 20
+      let scanBudget = byteLimit - minimumRecheckBytes
 
-      try MessageEventSourceSchema.withSnapshot(
+      let scannedBytes = try MessageEventSourceSchema.withSnapshot(
         path: src,
         limits: .init(
-          timeout: Double(ms) / 1000, rows: 995903, bytes: byteLimit - reserve,
-          valueBytes: min(8 << 20, byteLimit - reserve)),
+          timeout: Double(ms) / 1000, rows: 995903, bytes: scanBudget,
+          valueBytes: 8 << 20),
         isCancelled: { ContinuousClock.now >= deadline }
       ) { db in
         try anchor.verify()
@@ -57,28 +101,39 @@ enum Capture {
         let passes = try MessageEventConversationLookup.passes(for: journal.meta.filter, in: db)
 
         for pass in passes {
-          try db.forEachRow(msg, pass.bindings) { r in
+          try db.forEachRow(msg, pass.bindings, starting: { CaptureRow(encoding: pass.encoding) },
+                            accumulate: { try $0.append($1, $2) }) { captureRow in
+            let r = SQLiteReader.Row(values: captureRow.values)
             try autoreleasepool {
               try journal.check()
               let member = try membership(r, pass)
               let (c, m) = (member.chatRowID, member.messageRowID)
               let (cg, mg) = (member.chatGUID, member.messageGUID)
-              let fields = MessageEventMessageSource.Field.allCases
-              let inputs = try fields.map { try MessageEventMessageSource.Observation($0, row: r) }
-              let v = inputs.map { Observation($0.status.rawValue, $0.bytes) }
+              typealias Field = MessageEventMessageSource.Field
+              let inputs = try Dictionary(uniqueKeysWithValues: CaptureRow.remainder.map {
+                ($0, try MessageEventMessageSource.Observation($0, row: r, encoding: pass.encoding))
+              })
+              func observation(_ field: Field) throws -> Observation {
+                guard let input = inputs[field] else { throw MessageEventMessageSource.Failure.invalidProjection }
+                return Observation(input.status.rawValue, input.bytes)
+              }
               let old = try journal.priorMembership(cg, mg)
-              let rawDigest = v[4].fingerprint
-              let projected = try MessageEventReactionProjection.encode(
-                Dictionary(uniqueKeysWithValues: zip(fields, inputs)))
+              let summary = try observation(.summary)
+              let rawDigest = summary.fingerprint
+              let projected = try MessageEventReactionProjection.encode(inputs)
+              let dates = try [observation(.dateEdited), observation(.dateRetracted)]
               let record = try journal.summaryRecord(
-                v[4], digest: rawDigest, old: old, projection: projected, dates: v[5...6])
-              var hashes = Data()
-              var av = Data()
-              let parts = [
-                Array(v[0..<4]), [v[4]], [v[5]], [v[6]], Array(v[7...12]), Array(v[13...15]),
-                Array(v[16...17]),
+                summary, digest: rawDigest, old: old, projection: projected, dates: dates[...])
+              var hashes = try captureRow.contentDigest()
+              var av = Data([try code(captureRow.contentStatus)])
+              let parts: [[Field]] = [
+                [.summary], [.dateEdited], [.dateRetracted],
+                [.associationType, .associationGUID, .associationEmoji, .isFromMe, .handleID, .date],
+                [.error, .isDelivered, .dateDelivered], [.isRead, .dateRead],
               ]
-              for (index, sub) in parts.enumerated() {
+              for (offset, fields) in parts.enumerated() {
+                let index = offset + 1
+                let sub = try fields.map(observation)
                 if index == 2 || index == 3 {
                   if record[0] == 1, let old {
                     let oldHashes = try old[3].bytes(256)
@@ -122,8 +177,11 @@ enum Capture {
         }
         try journal.check()
         try anchor.verify()
+        return db.byteCount
       }
 
+      // The recheck can use unspent scan bytes within the same 256 MiB total.
+      let recheckBytes = min(SourceSchema.catalogReadBytes, byteLimit - scannedBytes)
       let verifySource: () throws -> Void = {
         try lease.validate()
         try journal.check()
@@ -132,8 +190,8 @@ enum Capture {
         try MessageEventSourceSchema.withSnapshot(
           path: src,
           limits: .init(
-            timeout: Double(ms) / 1000, rows: 4097, bytes: reserve,
-            valueBytes: min(1 << 20, reserve)), isCancelled: { ContinuousClock.now >= deadline }
+            timeout: Double(ms) / 1000, rows: 4097, bytes: recheckBytes,
+            valueBytes: 1 << 20), isCancelled: { ContinuousClock.now >= deadline }
         ) { latest in
           guard try SourceSchema.read(latest).digest == expectedSchema else {
             throw ContinuityFailure.schemaChanged
@@ -148,7 +206,7 @@ enum Capture {
       journal.clearGuard()
       var rollbackFailure: Error?
       if sqlite3_get_autocommit(journal.db) == 0 {
-        do { try journal.exec("ROLLBACK") } catch { rollbackFailure = error }
+        do { try rollback(journal) } catch { rollbackFailure = error }
       }
       if journal.committing || rollbackFailure != nil {
         return journal.classifyRecovery(path: dst, lease: lease)
@@ -177,9 +235,12 @@ enum Capture {
       }
       if let anchor = initialAnchor {
         do { try anchor.verify() } catch ContinuityFailure.sourceReset {
-          status = "sourceReset"
+          return "sourceReset"
         } catch {}
       }
+      if let failure = error as? MessageEventMemoryBudget.Failure { throw failure }
+      // A recoverable gap would otherwise allow another poll after rollback.
+      if status == "observationGap" || status == "sourceUnavailable" { try memory.check() }
     }
     return status
   }

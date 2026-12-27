@@ -24,6 +24,7 @@ final class Journal {
   let deadline: ContinuousClock.Instant
   let recovering: Bool
   var cache: [String: OpaquePointer] = [:]
+  let memory: MessageEventMemoryBudget?
   var vmInterrupted = false
   func installDeadlineGuard() {
     sqlite3_progress_handler(
@@ -45,7 +46,13 @@ final class Journal {
   var head: Int64 = 0, writes = 0, seen = 0
   var window = MessageEventJournalLimits.CaptureWindow()
   var events: Int { window.eventCount }
+  var onPageCacheWait: (() -> Void)?
+  private var writesSinceCacheCheck = 0
   let empty = Data(SHA256.hash(data: Data()))
+  private static let missingAttachmentHash = Data(SHA256.hash(data: Data("missing-attachment-schema-v1".utf8)))
+  private var absentAttachment: (hash: Data, status: UInt8) {
+    attachmentsAvailable ? (empty, 0) : (Self.missingAttachmentHash, 1)
+  }
   let stamp = Date().ISO8601Format(
     .iso8601(timeZone: .gmt).year().month().day().time(includingFractionalSeconds: true).timeZone(
       separator: .colon))
@@ -53,8 +60,10 @@ final class Journal {
   let retainedLease: RecoveryLease
   init(
     _ path: String, _ deadline: ContinuousClock.Instant, _ lease: RecoveryLease,
-    recovering: Bool = false, role: EventRole = EVENT_WRITE
+    recovering: Bool = false, role: EventRole = EVENT_WRITE,
+    memory: MessageEventMemoryBudget? = nil
   ) throws {
+    self.memory = memory
     retainedLease = lease
     self.deadline = deadline
     self.recovering = recovering
@@ -68,6 +77,7 @@ final class Journal {
   }
   func check() throws {
     guard ContinuousClock.now < deadline else { throw SQLiteReadTransaction.Failure.deadline }
+    try memory?.checkpoint()
   }
   func exec(_ sql: String) throws {
     let rc = policy_exec(db, sql)
@@ -126,6 +136,30 @@ final class Journal {
     try run(sql, args) { s in
       let rc = policy_step(s)
       guard rc == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw Failure.sqlite(rc) }
+    }
+    // The statement has reset, so SQLite can flush its dirty pages.
+    try checkPageCacheAfterWrite()
+  }
+  private func checkPageCacheAfterWrite() throws {
+    writesSinceCacheCheck += 1
+    guard writesSinceCacheCheck == 256 else { return }
+    writesSinceCacheCheck = 0
+
+    var bytes: Int32 = 0, unusedHighWater: Int32 = 0
+    let rc = sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &bytes, &unusedHighWater, 0)
+    guard rc == SQLITE_OK else { throw Failure.sqlite(rc) }
+    guard bytes > 8 << 20 else { return }
+    // Flushing preserves the outer transaction. A brief reader may block it.
+    // Once the measured cache exceeds 16 MiB, wait within the capture deadline
+    // before admitting more writes. Both thresholds apply to this pager reading.
+    while true {
+      try check()
+      let flush = sqlite3_db_cacheflush(db)
+      if flush == SQLITE_OK { return }
+      guard flush == SQLITE_BUSY else { throw Failure.sqlite(flush) }
+      if bytes <= 16 << 20 { return }
+      onPageCacheWait?()
+      Thread.sleep(forTimeInterval: 0.01)
     }
   }
   func begin() throws {
@@ -210,10 +244,14 @@ final class Journal {
         writes += 1
       }
     } else {
+      // During initialization every membership is new. The attachment scan will
+      // replace this value only for messages with an actual association.
+      let attachment = meta.initialized
+        ? (hash: Data(repeating: 0, count: 32), status: UInt8(2)) : absentAttachment
       try write(
         "INSERT OR ROLLBACK INTO baseline(chat_guid,message_guid,message_rowid,chat_rowid,component_hashes,availability,summary_facets,projection) VALUES(?,?,?,?,?,?,?,?)",
         [
-          .b(cg), .b(mg), .i(m), .i(c), .b(h + Data(repeating: 0, count: 32)), .b(a + Data([2])),
+          .b(cg), .b(mg), .i(m), .i(c), .b(h + attachment.hash), .b(a + Data([attachment.status])),
           .b(f), .b(p),
         ])
       id = sqlite3_last_insert_rowid(db)
@@ -223,6 +261,7 @@ final class Journal {
     try write("INSERT OR ROLLBACK INTO seen VALUES(?,?,0)", [.i(id), .i(mask)])
     seen += 1
   }
+
   func applyAttachment(_ row: [V], _ h: Data, _ status: UInt8) throws {
     let id = row[0]
     let oh = try row[1].bytes(256)
@@ -265,16 +304,14 @@ final class Journal {
   var attachmentsAvailable = true
   func finish(_ verifySource: () throws -> Void) throws {
     var last: Int64 = 0
-    while let r = try one(
+    // Later captures must also detect the removal of a previous attachment.
+    while meta.initialized, let r = try one(
       "SELECT s.id,b.component_hashes,b.availability FROM seen s JOIN baseline b ON b.id=s.id WHERE s.id>? AND s.attachment_seen=0 ORDER BY s.id LIMIT 1",
       [.i(last)])
     {
       last = try r[0].int()
-      try applyAttachment(
-        r,
-        attachmentsAvailable
-          ? empty : Data(SHA256.hash(data: Data("missing-attachment-schema-v1".utf8))),
-        attachmentsAvailable ? 0 : 1)
+      let absent = absentAttachment
+      try applyAttachment(r, absent.hash, absent.status)
     }
     let cols = "b.id,b.chat_guid,b.message_guid,b.message_rowid,b.availability,b.projection"
     last = 0
@@ -311,6 +348,7 @@ final class Journal {
     if meta.initialized && writes == 0 {
       try verifySource()
       try exec("ROLLBACK")
+      try memory?.check()
       return
     }
     guard meta.generation < Int64.max,
@@ -339,6 +377,7 @@ final class Journal {
     try check()
     try verifySource()
     try clearStaging()
+    try memory?.check()
     committing = true
     try exec("COMMIT")
     committing = false

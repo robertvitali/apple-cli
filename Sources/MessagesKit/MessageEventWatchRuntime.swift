@@ -37,6 +37,7 @@ enum MessageEventWatchRuntime {
           type: AppleErrorType.upstream, message: "streamRegistryFull", exitCode: AppleExit.upstream,
           remediation: "List event streams and preview retirement of an unused stream before starting another.")
       case let failure as StreamInitializationFailure: issue = .upstream(failure.message)
+      case let failure as MessageEventMemoryBudget.Failure: issue = .upstream(failure.rawValue)
       case let limit as MessageEventCaptureLimit: issue = .upstream(limit.rawValue)
       case let failure as MessageEventJournalSchema.IntegrityBudgetFailure:
         issue = .upstream(failure.rawValue)

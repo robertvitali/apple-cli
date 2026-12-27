@@ -54,13 +54,15 @@ A resumed stream keeps its original conversation filter. If you supply the filte
 
 A control record has `data.record_type` such as `stream_started` or `stream_resumed`. An event has `data.record_type` equal to `event`, a `data.cursor`, and a `data.event` object with a sequence and change categories. Its `data.delivery_mode` is `live` or `replay`.
 
+The watcher checks peak resident memory during startup, capture and replay. If the process exceeds 512 MiB or macOS cannot report the peak, the watcher stops with `processMemory`. This is a sampled limit. Allocations can exceed it between checks. Resume in a fresh process from the last checkpoint you saved after processing a complete record. If the problem repeats, reconcile current state and start a new stream with fewer conversations.
+
 Each stream tracks up to 250,000 message-to-conversation memberships to compare observations. If the selected conversations exceed that limit, the watcher reports a capacity error. To watch a smaller set, start a new stream with a narrower conversation filter. The stream database can grow to 512 MiB, with a separate limit of 768 MiB for its SQLite rollback journal.
 
 Each stream retains at most 100,000 events and 64 MiB of event payload. If your checkpoint expires, the command reports `resynchronization_required`. Reconcile the current Messages state for your filter, then start a fresh stream and save its initial checkpoint. Events evicted from the old journal cannot be replayed.
 
 Streams persist after the watcher exits. The local registry holds up to four streams, including ones being created or retired. Run `apple messages event-streams list` to inspect their IDs and retention bounds.
 
-If a new baseline fails before `stream_started` and the error includes `stream_id=<id>`, look up that exact ID. If that ID is listed as `incomplete`, it occupies a slot and has no usable cursor. To reclaim that slot, set `STREAM_ID` to the ID from the error and preview retirement with `apple messages event-streams retire "$STREAM_ID" --dry-run`. The preview leaves the slot occupied. After checking the ID in the preview, free that slot with `apple messages event-streams retire "$STREAM_ID" --execute`. Correct the original baseline error before starting a fresh stream.
+If a new baseline fails before `stream_started` and the error includes `stream_id=<id>`, look up that exact ID. If that ID is listed as `incomplete`, it occupies a slot and has no usable cursor. If baseline validation times out or exceeds the memory budget after the commit, the ID can be listed as `ready` even though the command returned no initial checkpoint. To reclaim that slot, set `STREAM_ID` to the ID from the error and preview retirement with `apple messages event-streams retire "$STREAM_ID" --dry-run`. The preview leaves the slot occupied. After checking the ID in the preview, free that slot with `apple messages event-streams retire "$STREAM_ID" --execute`. Correct the original baseline error before starting a fresh stream.
 
 If startup returns `streamRegistryFull`, list the streams and use the same preview and retirement steps for one you no longer need. Retiring a stream invalidates its saved cursors.
 
