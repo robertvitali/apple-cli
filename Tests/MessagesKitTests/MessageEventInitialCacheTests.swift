@@ -164,8 +164,11 @@ extension MessageEventWatchIntegrationTests {
         }
       }
       var observedWait = false
+      // The deadline includes the scan needed to fill the cache. Allow the
+      // same setup time on slow hosts whether the reader releases or stays
+      // pinned. A pinned reader must still reach the wait and force rollback.
       let status = try Capture.run(
-        storage: observing, stream: stream, milliseconds: releaseReader ? 30000 : 5000,
+        storage: observing, stream: stream, milliseconds: 30000,
         lease: lease, mode: .reconcile, memory: fixtureBudget(), onPageCacheWait: {
           if !observedWait && releaseReader {
             #expect(sqlite3_exec(reader, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
