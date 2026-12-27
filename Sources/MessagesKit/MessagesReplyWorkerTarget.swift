@@ -143,15 +143,7 @@ struct MessagesReplyWorkerTarget {
             }
             let otherText = Data((archived[..<range.lowerBound] + archived[range.upperBound...]).utf8)
             guard !ReplyThreadWitness.couldDisplay(literal, in: otherText) else { throw ReplyError.targetDrift }
-            try scope.forEachRow("""
-                SELECT typeof(text) AS plain_type, CAST(text AS BLOB) AS plain, attributedBody AS archive
-                FROM message WHERE _rowid_!=?1
-                """, [String(selected.id)]) { row in
-                try checkMessagesAXDeadline(deadline)
-                guard try !possibleDisplayedTexts(in: row, encoding: encoding, root: literal).root else {
-                    throw ReplyError.targetDrift
-                }
-            }
+            try checkUniqueBubble(in: scope, excluding: selected.id, literal: literal, encoding: encoding, deadline: deadline)
         }
         if let prefix = request.sandboxPrefix,
            !selected.decoded.hasLabel(prefix, displayed: body) {
@@ -229,6 +221,19 @@ struct MessagesReplyWorkerTarget {
         let decoded = NativeMessageParts.decode(archive, requireExactText: true)
         return Message(id: id, fromMe: owner == 1, body: try text("body") ?? AttributedBody.decode(archive), decoded: decoded,
                        origin: origin, linkageIsNull: originGUID == nil && originPart == nil)
+    }
+
+    func checkUniqueBubble(in scope: SQLiteReadTransaction, excluding message: Int64, literal: Data,
+                           encoding: MessagesNativeTargetLookup.StoredTextEncoding, deadline: WorkerDeadline) throws {
+        try scope.forEachRow("""
+            SELECT typeof(text) AS plain_type, CAST(text AS BLOB) AS plain, attributedBody AS archive
+            FROM message WHERE _rowid_!=?1
+            """, [String(message)]) { row in
+            try checkMessagesAXDeadline(deadline)
+            guard try !possibleDisplayedTexts(in: row, encoding: encoding, root: literal).root else {
+                throw ReplyError.targetDrift
+            }
+        }
     }
 
     private func possibleDisplayedTexts(in row: SQLiteReader.Row, encoding: MessagesNativeTargetLookup.StoredTextEncoding,

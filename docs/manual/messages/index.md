@@ -14,6 +14,7 @@ apple messages
 
 ## Subcommands
 
+- [`activity`](./activity.md) — Inspect typing and Focus indicators in the open iMessage conversation.
 - [`attachment`](./attachment/index.md) — Inspect or retrieve attachments from an exact Messages target.
 - [`automation`](./automation/index.md) — Read or recover shared Messages automation state.
 - [`chats`](./chats.md) — List named group chats (chat_identifier, display_name, last activity, participants).
@@ -36,6 +37,7 @@ apple messages
 - [`resolve-group`](./resolve-group.md) — Identify an iMessage group by saved GUID, group name, or participant roster.
 - [`search`](./search.md) — Search messages: fuzzy (WRatio) + threshold + time window (or contains/exact).
 - [`send`](./send.md) — Send an iMessage/SMS (sends on call; --dry-run previews).
+- [`typing`](./typing.md) — Start, inspect or stop a bounded typing session in the open iMessage conversation.
 - [`undo-send`](./undo-send.md) — Inspect a message part or undo a recent, own, single-part text iMessage.
 - [`watch`](./watch.md) — Observe Messages changes as newline-delimited JSON and resume from a saved cursor.
 

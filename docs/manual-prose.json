@@ -5,6 +5,36 @@
   "apple mail templates": {
     "description": "Templates are `*.md` text files, one per template, in `~/.apple-cli/mail-templates/`. Set `APPLE_MAIL_TEMPLATES_DIR` to use another folder: it names the template folder itself, so `save` and `delete` act directly on the `*.md` files in it, and it should be a folder used only for templates. A leading `~` follows the same rules as the CLI's other path settings: `~`, `~/…` and `~yourname/…` mean your home folder, any other `~` form is refused as a `validation_error` (exit 64), and any other relative value is under the working directory."
   },
+  "apple messages typing": {
+    "description": "Choose `on`, `status` or `off`. Both `on` and `off` require explicit `--execute` for a live action. Use `--dry-run` for a read-only preview. `status` is read-only.\n\nKeep one iMessage conversation open in front with the empty message field focused. Choose a unique, visible, saved plain text bubble at part 0. Accessibility access is required. Leave Messages alone until the command finishes. The worker inserts one space and checks the field again before clearing it. Another edit between those calls could be overwritten. No message is sent.",
+    "examples": [
+      {
+        "title": "Preview a session with example row IDs and a fresh UUID.",
+        "command": "session=$(uuidgen)\napple messages typing on --chat-rowid 3 --message-rowid 42 --session-id \"$session\" --duration 5 --dry-run"
+      },
+      {
+        "title": "Start the session in the foreground.",
+        "command": "apple messages typing on --chat-rowid 3 --message-rowid 42 --session-id \"$session\" --duration 5 --execute"
+      },
+      {
+        "title": "In a second terminal, set `session` to the same UUID. Run `status`, then set `operation` to the returned `operation_id` to request an early stop.",
+        "command": "apple messages typing status --chat-rowid 3 --message-rowid 42 --session-id \"$session\"\napple messages typing off --chat-rowid 3 --message-rowid 42 --session-id \"$session\" --operation-id \"$operation\" --execute"
+      }
+    ],
+    "notes": "Use a fresh UUID for every session. The duration is 1–10 seconds. Setup and cleanup take additional time. A pending operation may appear before it accepts a stop. Wait for the original `on` result. After an interruption or unverified cleanup, inspect the draft and run `apple messages automation activity-status` before considering recovery. Do not repeat the operation.\n\nDirect chats require macOS 14 or later. Groups require macOS 26 or later. Other people may see typing dots. Local cleanup cannot confirm that they appeared.",
+    "output": "The JSON `data` object includes `chat_rowid`, `message_rowid`, `session_id`, `dry_run` and `state`. Preview states are `would-check-open-composer` and `would-request-stop`. `status` returns `pending` with an `operation_id` or `no-matching-operation`. `stop-submitted` acknowledges the request only. The original `on` command reports `finished` with `operation_id` and `verification` describing local cleanup or a stop before insertion."
+  },
+  "apple messages activity": {
+    "description": "Inspect the open iMessage conversation once. Use its newest saved message, a unique visible plain text bubble at part 0. Requires Accessibility access. This command never opens a conversation, sends a message or presses Notify Anyway.",
+    "examples": [
+      {
+        "title": "Inspect activity with example row IDs.",
+        "command": "apple messages activity --chat-rowid 3 --message-rowid 42"
+      }
+    ],
+    "notes": "Only the last ten exposed transcript rows are inspected. Group activity may be incomplete. A label cannot establish who is typing or whether typing just started. A historical view, missing labels or unavailable evidence can leave either result `unknown`. Never interpret `unknown` as idle or Focus off.",
+    "output": "The JSON `data` object includes `chat_rowid`, `message_rowid`, `typing`, `focus` and `reason`. `typing` is `typing_label` or `unknown`. `focus` is `notifications_silenced` for a silenced label paired with a notification override, `notify_anyway_available` for the override alone, or `unknown`. `reason` explains the observation or why the CLI could not verify it."
+  },
   "apple messages recent": {
     "description": "Returns recent Messages rows with the same JSON envelope as the rest of the CLI. Each message says which conversation it came from — `chat_identifier` and `chat_guid` (both `string|null`: null when the message maps to no chat row) and `is_group` (true when that chat's `style` is 43). A message joined to several chats reports the one with the lowest chat row id. `--direct-only` drops group-chat messages; the filter runs in SQL, before `--limit`, so a request for N messages still returns up to N rather than N-minus-the-groups. It excludes group chats specifically, not everything that is not a 1:1: a message belonging to no chat row at all is KEPT, because it is not in a group chat, and those are the ones with a null `chat_identifier`. A message that belongs to several chats is judged by the same lowest-row-id chat its `is_group` comes from, so a message in both a 1:1 and a group survives when the 1:1 chat has the lower row id and is excluded when the group does. The `direct_only` field echoes the flag back, and `direct_only_applied` says whether the filter actually ran — they differ only when the store cannot say which chat a message belongs to, in which case group messages are still present. Each message also includes `has_attachments` and an `attachments` array. Attachment paths are derived from chat.db metadata only: `filename` is the stored value, `path` is present only when an absolute standardized path can be derived, and `exists` is true or false only after a conservative local-root probe. The probe keeps automatic downloads disabled. If an attachment folder requires a download to inspect, `exists` is null. A skipped probe also returns null.",
     "examples": [

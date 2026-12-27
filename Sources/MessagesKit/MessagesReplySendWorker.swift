@@ -328,6 +328,7 @@ struct MessagesWorkerRegistry: WorkerOperationRegistry, @unchecked Sendable {
     }
 
     func operation(for command: WorkerCommand) -> (any WorkerOperation)? {
+        if command.name == "messages.typing" { return MessagesTypingWorker.operation(for: command) }
         if command.name == "messages.undo-send" { return undoSend.operation(for: command) }
         return reaction.operation(for: command) ?? reply.operation(for: command) ?? attachment.operation(for: command) ?? edit.operation(for: command)
             ?? MessagesConversationWorker.operation(for: command)

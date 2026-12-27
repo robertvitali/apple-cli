@@ -7996,3 +7996,83 @@ private extension Composer {
                  checkTarget: { _ in try validateTarget() })
     }
 }
+
+struct MessagesTypingAXTests {
+    private func scene() -> Driver {
+        let driver = Driver()
+        driver.message.identifierValue = "Sticker"
+        let panel = Node(roleValue: "AXGroup", staticChildren: [driver.mainTranscript, driver.normalBody])
+        driver.window.dynamicChildren = { [panel] in [panel] }
+        driver.normalBody.staticLinked = [driver.mainTranscript]
+        return driver
+    }
+
+    @Test(arguments: ["clear", "text", "focus", "attachment", "bubble", "service", "window", "panel"])
+    func typingRetainsOwnershipBeforeCleanup(change: String) throws {
+        let driver = scene()
+        let view = try MessagesTypingAX.capture(text: "apple-cli-test target", driver: driver, deadline: fiveSec()) { _, _, _ in true }
+        var writes: [String] = []
+        let session = MessagesTypingLifetime(stopped: { false }, check: { expected, deadline in
+            try view.recheck(driver, deadline)
+            try view.requireDraft(expected, driver: driver, deadline: deadline)
+        }, write: { value, latestStart, deadline in
+            writes.append(value)
+            try view.field.setValue(value, latestStart: latestStart, deadline: deadline)
+            guard !value.isEmpty else { return }
+            switch change {
+            case "text": driver.normalBody.applyBodyText("keep this draft")
+            case "focus": driver.appFocusedOverride = driver.replyBody
+            case "attachment": driver.normalBody.staticChildren = [attachmentNode()]
+            case "bubble": driver.message.staticChildren.first?.bubbleText = "another conversation"
+            case "service": driver.normalBody.bodyEvidence = .init(valueKind: .string(1), characterCount: 1, placeholder: "Text Message")
+            case "window": driver.processAvailable = false
+            case "panel": driver.window.dynamicChildren = { [driver] in [driver.mainTranscript, driver.replyBody] }
+            default: break
+            }
+        }, now: { writes.isEmpty ? 0 : 1_000_000_000 })
+        if change == "clear" {
+            #expect(try session.run(seconds: 1, deadline: .millisecondsFromNow(15_000)) == .cleared)
+            #expect(writes == [" ", ""])
+        } else {
+            #expect(throws: (any Error).self) { try session.run(seconds: 1, deadline: .millisecondsFromNow(15_000)) }
+            #expect(writes == [" "])
+            if change == "text" { #expect(driver.normalBody.bodyText == "keep this draft") }
+        }
+        #expect(driver.openCount == 0)
+        #expect(driver.sendMessage.performed.isEmpty)
+    }
+
+    @Test(arguments: ["messageBodyField", "CKBalloonTextView"])
+    func hiddenAnchorOrFieldRefusesTyping(identifier: String) {
+        let driver = scene()
+        #expect(throws: MessagesAXNavigationError.self) {
+            try MessagesTypingAX.capture(text: "apple-cli-test target", driver: driver, deadline: fiveSec()) {
+                node, _, deadline in try node.identifier(deadline: deadline) != identifier
+            }
+        }
+        #expect(driver.normalBody.bodyText.isEmpty)
+    }
+
+    @Test func typingReplacementPrecedesHitTestTimeout() throws {
+        let driver = scene()
+        var timedOut = false
+        let view = try MessagesTypingAX.capture(text: "apple-cli-test target", driver: driver, deadline: fiveSec()) { _, _, _ in
+            if timedOut { throw MessagesAXNavigationError.axFailure }
+            return true
+        }
+        let replacement = Node(roleValue: "AXTextField")
+        replacement.identifierValue = "messageBodyField"
+        let changed = Node(roleValue: "AXGroup", staticChildren: [driver.mainTranscript, replacement])
+        driver.window.dynamicChildren = { [changed] in [changed] }
+        timedOut = true
+        #expect(throws: MessagesAXNavigationError.targetDrift) { try view.recheck(driver, fiveSec()) }
+    }
+
+    @Test func typingRefusesPriorDraftBeforeMutation() throws {
+        let driver = scene()
+        driver.normalBody.applyBodyText("private draft")
+        let view = try MessagesTypingAX.capture(text: "apple-cli-test target", driver: driver, deadline: fiveSec()) { _, _, _ in true }
+        #expect(throws: (any Error).self) { try view.requireDraft("", driver: driver, deadline: fiveSec()) }
+        #expect(driver.normalBody.bodyText == "private draft")
+    }
+}

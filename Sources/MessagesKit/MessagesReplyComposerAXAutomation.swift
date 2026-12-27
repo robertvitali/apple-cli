@@ -59,23 +59,72 @@ protocol MessagesReplyFieldReading {
 extension LiveAXElement: MessagesReplyFieldReading {
     func replyFieldText(parent: any MessagesAXElement, window: any MessagesAXElement, linkedTranscript: (any MessagesAXElement)?,
                         deadline: WorkerDeadline) throws -> (text: String, placeholder: String?) {
+        try readComposerField(parent: parent, window: window, linkedTranscript: linkedTranscript, deadline: deadline, typing: nil)
+    }
+
+    static func requireTypingRead(_ status: AXError) throws {
+        if status == .cannotComplete { throw MessagesAXNavigationError.axFailure }
+    }
+
+    // A timed-out attribute permits one fresh cleanup check. Never let it
+    // hide a different field, attachment, changed text or lost focus.
+    static func checkTypingTimeouts(_ values: [AnyObject], parent: AXUIElement, window: AXUIElement,
+                                    transcript: AXUIElement?, expected: String, placeholder: String) throws {
+        let drift = MessagesAXNavigationError.targetDrift
+        guard values.count == 8 else { throw drift }
+        let missing = values.map { value -> Bool in
+            var error = AXError.success
+            return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetType(value as! AXValue) == .axError
+                && AXValueGetValue(value as! AXValue, .axError, &error) && error == .cannotComplete
+        }
+        let timedOut = missing.contains(true)
+        if !missing[0] {
+            let text = try checkedReplyFieldText(value: values[0], count: NSNumber(value: expected.utf16.count))
+            guard text.utf8.elementsEqual(expected.utf8) else { throw drift }
+        }
+        guard missing[1] || CFEqual(values[1], parent), missing[2] || CFEqual(values[2], window),
+              missing[3] || (values[3] as? NSArray)?.count == 0,
+              missing[4] || (CFGetTypeID(values[4]) == CFBooleanGetTypeID() && CFEqual(values[4], kCFBooleanTrue))
+        else { throw drift }
+        if !missing[5] {
+            if let transcript {
+                guard let links = values[5] as? NSArray, links.count == 1,
+                      CFEqual(links[0] as CFTypeRef, transcript) else { throw drift }
+            } else if !replyFieldHasNoValue(values[5]), (values[5] as? NSArray)?.count != 0 { throw drift }
+        }
+        if !missing[6], !replyFieldHasNoValue(values[6]),
+           try checkedInteger(values[6], limit: 4096) != expected.utf16.count { throw drift }
+        if !missing[7], try checkedReplyPlaceholder(values[7])?.utf8.elementsEqual(placeholder.utf8) != true { throw drift }
+        if timedOut { throw MessagesAXNavigationError.axFailure }
+    }
+
+    func readComposerField(parent: any MessagesAXElement, window: any MessagesAXElement,
+                           linkedTranscript: (any MessagesAXElement)?, deadline: WorkerDeadline,
+                           typing: (expected: String, placeholder: String)?) throws -> (text: String, placeholder: String?) {
         let names = [kAXValueAttribute, kAXParentAttribute, kAXWindowAttribute, kAXChildrenAttribute, kAXFocusedAttribute, kAXLinkedUIElementsAttribute, kAXNumberOfCharactersAttribute, kAXPlaceholderValueAttribute] as CFArray
         // Messages can return noValue for the batched count even when its individual read succeeds.
         func readCharacterCount() throws -> Int {
             try prepareReplyRead(deadline)
             var rawCount: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &rawCount) == .success,
-                  let rawCount else { throw MessagesAXNavigationError.unknownAXValue }
+            let status = AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &rawCount)
+            if typing != nil { try Self.requireTypingRead(status) }
+            guard status == .success, let rawCount else { throw MessagesAXNavigationError.unknownAXValue }
             try checkMessagesAXDeadline(deadline)
             return try Self.checkedInteger(rawCount, limit: 4096)
         }
         let countBefore = try readCharacterCount()
+        if let typing, countBefore != typing.expected.utf16.count { throw MessagesAXNavigationError.targetDrift }
         var raw: CFArray?
         try prepareReplyRead(deadline)
         let status = AXUIElementCopyMultipleAttributeValues(element, names, [], &raw)
         try checkMessagesAXDeadline(deadline)
         guard status == .success, let values = raw as? [AnyObject], values.count == 8 else {
             throw MessagesAXNavigationError.axFailure
+        }
+        if let typing, let parent = parent as? LiveAXElement, let window = window as? LiveAXElement {
+            try Self.checkTypingTimeouts(values, parent: parent.element, window: window.element,
+                transcript: (linkedTranscript as? LiveAXElement)?.element, expected: typing.expected,
+                placeholder: typing.placeholder)
         }
         guard let parent = parent as? LiveAXElement, let window = window as? LiveAXElement,
               CFGetTypeID(values[1]) == AXUIElementGetTypeID(), CFEqual(values[1], parent.element),

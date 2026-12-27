@@ -520,6 +520,37 @@ support or live reliability.
    indicator or Focus control as unknown. Even when the newest message is
    visible, a missing indicator alone cannot establish that the recipient
    is idle or has Focus off.
+
+   Use `apple messages activity --chat-rowid 3 --message-rowid 42` with the
+   newest message. These example row numbers are synthetic. Observation
+   requires one open iMessage chat and a unique, visible plain text bubble
+   at part 0 (12–2048 UTF-8 bytes). It never selects a chat. The ten most
+   recent exposed rows can exclude group members or the latest events.
+   A `typing_label` is a visible label, not proof of a sender or a transition.
+   Focus results distinguish a visible notification override from a paired
+   silenced label. Neither invokes Notify Anyway. Unsupported labels, missing
+   evidence and historical views yield `unknown`.
+
+   Start `apple messages typing on --chat-rowid 3 --message-rowid 42 --session-id "$session" --duration 5 --execute`
+   with a fresh UUID and keep the process running. Preview with `--dry-run`.
+   Use the same chat, message and session IDs with `typing status` to obtain
+   the pending operation ID. Pass it to `typing off --operation-id "$operation" --execute`
+   with those same three IDs. An operation can be pending before the worker
+   accepts stop requests. Only the original command reports cleanup.
+   A new session needs a new UUID.
+
+   Leave the empty iMessage field focused. The worker writes a single space
+   and requests removal after 1–10 seconds or an earlier stop. Accessibility
+   calls and cleanup take additional time within a 40-second command budget.
+   The worker rechecks the retained view and exact draft before clearing.
+   Do not interact with Messages during the session. A concurrent change
+   can occur between checks and writes. Replacing the space with identical
+   text is indistinguishable. Switching chats, a crash or loss of focus can
+   leave a space and a pending operation. Inspect the draft and
+   `messages automation activity-status` before considering recovery.
+   Neither local observation nor cleanup proves remote indicator delivery.
+   Group execution requires macOS 26 or newer and group visibility varies.
+
 9. Edit requires an eligible own sent message, preview, runtime eligibility check
    and persisted content/history verification.
 10. Undo Send is explicitly named and requires own-message and time/eligibility

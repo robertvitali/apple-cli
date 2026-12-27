@@ -820,3 +820,151 @@ private struct StrictJSONParser {
     mutating private func consumeIf(_ b: UInt8) -> Bool { if peek() == b { index += 1; return true }; return false }
     mutating private func expect(_ b: UInt8) throws { guard consumeIf(b) else { throw AppleAutomationJournal.Error.malformedState } }
 }
+
+extension AppleAutomationJournal {
+    package static func typingOperation(root: String, conversation: TargetDigest, session: TargetDigest) throws -> UUID? {
+        guard let fd = try openTypingRoot(root) else { return nil }
+        defer { close(fd) }
+        let operation = try matchingTypingOperation(rootFD: fd, conversation: conversation, session: session)
+        try validateTypingRoot(root, fd: fd)
+        return operation
+    }
+
+    package static func requestTypingStop(root: String, conversation: TargetDigest, session: TargetDigest, operationID: UUID) throws {
+        guard let fd = try openTypingRoot(root) else { throw Error.operationNotFound(operationID.uuidString) }
+        defer { close(fd) }
+        guard try matchingTypingOperation(rootFD: fd, conversation: conversation, session: session) == operationID else {
+            throw Error.operationNotFound(operationID.uuidString)
+        }
+        let name = typingStopName(operationID)
+        let tokenFD = try openTypingToken(rootFD: fd, name: name)
+        defer { close(tokenFD) }
+        try validateTypingRoot(root, fd: fd)
+        // A stopped or substituted directory has no worker lock. Never
+        // remove a path here. Signal the open object, even across a rename.
+        var flag: UInt8 = 1
+        guard try typingTokenPresent(rootFD: fd, name: name, tokenFD: tokenFD),
+              flock(tokenFD, LOCK_EX | LOCK_NB) == -1, errno == EWOULDBLOCK,
+              fsetxattr(tokenFD, stopAttribute, &flag, 1, 0, XATTR_CREATE) == 0 else {
+            throw Error.unsafeStateDirectory
+        }
+    }
+
+    private static func matchingTypingOperation(rootFD: Int32, conversation: TargetDigest, session: TargetDigest) throws -> UUID? {
+        guard let pending = try readSnapshot(rootFD: rootFD).pending,
+              pending.operationType == .typing,
+              pending.conversationDigest == conversation,
+              pending.messageDigest == session else { return nil }
+        return pending.operationID
+    }
+
+    private static func openTypingRoot(_ root: String) throws -> Int32? {
+        let fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        if fd < 0 {
+            guard errno == ENOENT else { throw Error.unsafeStateDirectory }
+            return nil
+        }
+        do {
+            try validateTypingRoot(root, fd: fd)
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    private static func validateTypingRoot(_ root: String, fd: Int32) throws {
+        var named = stat()
+        guard lstat(root, &named) == 0 else { throw Error.unsafeStateDirectory }
+        try validateDirectoryFD(fd, matches: named)
+    }
+
+    private static let stopAttribute = "org.apple-cli.typing.stop"
+
+    private static func typingStopName(_ id: UUID) -> String { ".typing-stop.\(id.uuidString)" }
+
+    private static func openTypingToken(rootFD: Int32, name: String) throws -> Int32 {
+        let fd = openat(rootFD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw Error.unsafeStateDirectory }
+        return fd
+    }
+
+    private static func typingTokenPresent(rootFD: Int32, name: String, tokenFD: Int32) throws -> Bool {
+        var named = stat()
+        if fstatat(rootFD, name, &named, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw Error.unsafeStateDirectory }
+            return false
+        }
+        var pinned = stat()
+        guard fstat(tokenFD, &pinned) == 0,
+              named.st_dev == pinned.st_dev, named.st_ino == pinned.st_ino,
+              (pinned.st_mode & S_IFMT) == S_IFDIR, pinned.st_uid == getuid(),
+              (named.st_mode & 0o7777) == 0o700,
+              (pinned.st_mode & 0o7777) == 0o700 else { throw Error.unsafeStateDirectory }
+        return true
+    }
+
+    package final class TypingStopToken {
+        private let root: String
+        private let rootFD: Int32
+        private let tokenFD: Int32
+        private let name: String
+
+        package init(root: String, operationID: UUID) throws {
+            guard let rootFD = try AppleAutomationJournal.openTypingRoot(root) else {
+                throw Error.unsafeStateDirectory
+            }
+            let name = AppleAutomationJournal.typingStopName(operationID)
+            do {
+                guard mkdirat(rootFD, name, 0o700) == 0 else { throw Error.syscall("mkdirat-typing-stop") }
+                let tokenFD = try AppleAutomationJournal.openTypingToken(rootFD: rootFD, name: name)
+                do {
+                    try AppleAutomationJournal.validateTypingRoot(root, fd: rootFD)
+                    guard flock(tokenFD, LOCK_EX | LOCK_NB) == 0,
+                          try AppleAutomationJournal.typingTokenPresent(rootFD: rootFD, name: name, tokenFD: tokenFD) else {
+                        throw Error.unsafeStateDirectory
+                    }
+                } catch {
+                    close(tokenFD)
+                    throw error
+                }
+                self.root = root
+                self.rootFD = rootFD
+                self.tokenFD = tokenFD
+                self.name = name
+            } catch {
+                close(rootFD)
+                throw error
+            }
+        }
+
+        private var retired = false
+
+        package func stopped() throws -> Bool {
+            if retired { return true }
+            try AppleAutomationJournal.validateTypingRoot(root, fd: rootFD)
+            guard try AppleAutomationJournal.typingTokenPresent(rootFD: rootFD, name: name, tokenFD: tokenFD) else {
+                throw Error.unsafeStateDirectory
+            }
+            var flag: UInt8 = 0
+            let count = fgetxattr(tokenFD, AppleAutomationJournal.stopAttribute, &flag, 1, 0, 0)
+            if count < 0 && errno == ENOATTR { return false }
+            guard count == 1, flag == 1 else { throw Error.unsafeStateDirectory }
+            return true
+        }
+
+        package func retire() throws {
+            if retired { return }
+            _ = try stopped()
+            guard unlinkat(rootFD, name, AT_REMOVEDIR) == 0 else {
+                throw Error.syscall("unlinkat-typing-stop")
+            }
+            retired = true
+        }
+
+        deinit {
+            close(tokenFD)
+            close(rootFD)
+        }
+    }
+}

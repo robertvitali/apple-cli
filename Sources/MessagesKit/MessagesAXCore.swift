@@ -751,7 +751,7 @@ final class LiveAXElement: MessagesAXElement {
 
     /// A hidden label can remain in AXChildren after the active service changes.
     /// Check that the live application still displays this element at its center.
-    func isDisplayed(in application: LiveAXElement, deadline: WorkerDeadline) throws -> Bool {
+    func isDisplayed(in application: LiveAXElement, deadline: WorkerDeadline, reportTimeout: Bool = false) throws -> Bool {
         func read<T>(_ name: String, _ type: AXValueType, into value: inout T) throws {
             guard let raw = try attribute(name, deadline: deadline),
                   CFGetTypeID(raw) == AXValueGetTypeID(),
@@ -769,6 +769,7 @@ final class LiveAXElement: MessagesAXElement {
         try application.prepare(deadline)
         let status = AXUIElementCopyElementAtPosition(application.element, x, y, &hit)
         try checkMessagesAXDeadline(deadline)
+        if reportTimeout { try Self.requireTypingRead(status) }
         guard status == .success, let hit else { return false }
         return sameIdentity(as: LiveAXElement(element: hit))
     }

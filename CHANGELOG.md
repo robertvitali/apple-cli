@@ -20,6 +20,10 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Added
 
+- `apple messages typing` starts a timed local typing session, checks its
+  operation ID and requests an early stop. `apple messages activity` reads
+  visible typing and Focus indicators. Both use a saved text message in the
+  open chat. Missing indicators remain unknown. Remote display is unverified.
 - `apple messages undo-send --dry-run` checks stored eligibility for one
   message part. Use `--execute` for a single unedited text iMessage within
   two minutes. The command checks a separate Messages window, attempts
