@@ -15,14 +15,15 @@ enum MessagesAttachmentTargetSnapshot {
             _ = try MessagesAttachmentSnapshot.storedColumns(in: scope, table: table, required: required,
                 unsupported: Failure.unsupportedSchema)
         }
-        var owners = 0
-        try scope.forEachRow("SELECT _rowid_ AS id FROM message WHERE CAST(guid AS BLOB)=CAST(?1 AS BLOB) LIMIT 2", [messageGUID]) { row in
-            guard case .integer(let id)? = row.values["id"], id == messageRowid else { throw Failure.targetDrift }
-            owners += 1
-        }
-        guard owners == 1 else { throw Failure.targetDrift }
+        // A row-ID selector still has to resolve to a uniquely owned native GUID.
+        try verifyOwner(scope, table: .chat, guid: chatGUID, rowid: chatRowid)
+        try verifyOwner(scope, table: .message, guid: messageGUID, rowid: messageRowid)
         var memberships = 0
-        try scope.forEachRow("SELECT chat_id, message_id FROM chat_message_join WHERE message_id=CAST(?1 AS INTEGER) OR CAST(message_id AS INTEGER)=CAST(?1 AS INTEGER) LIMIT 2", [String(messageRowid)]) { row in
+        try scope.forEachRow("""
+            SELECT chat_id, message_id FROM chat_message_join
+            WHERE \(try MessagesAttachmentSnapshot.membership(in: scope, table: "chat_message_join", column: "message_id", id: messageRowid))
+            LIMIT 2
+            """, [String(messageRowid)]) { row in
             guard case .integer(let chat)? = row.values["chat_id"], chat == chatRowid,
                   case .integer(let message)? = row.values["message_id"], message == messageRowid else { throw Failure.targetDrift }
             memberships += 1
@@ -30,25 +31,34 @@ enum MessagesAttachmentTargetSnapshot {
         guard memberships == 1 else { throw Failure.targetDrift }
         var matches = 0
         try scope.forEachRow("""
-            SELECT CASE WHEN typeof(c.guid)='text' THEN CAST(c.guid AS BLOB) END AS chat_guid,
-                   CASE WHEN typeof(m.guid)='text' THEN CAST(m.guid AS BLOB) END AS message_guid,
-                   typeof(j.chat_id) AS chat_type, typeof(j.message_id) AS message_type
-            FROM chat_message_join AS j
-            JOIN chat AS c ON c._rowid_=j.chat_id
-            JOIN message AS m ON m._rowid_=j.message_id
+            SELECT \(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding,
+                   CASE WHEN typeof(c.guid)='text' THEN CAST(c.guid AS BLOB) END AS chat_guid,
+                   CASE WHEN typeof(m.guid)='text' THEN CAST(m.guid AS BLOB) END AS message_guid
+            FROM chat AS c CROSS JOIN message AS m
             WHERE c._rowid_=CAST(?1 AS INTEGER) AND m._rowid_=CAST(?2 AS INTEGER)
             LIMIT 2
             """, [String(chatRowid), String(messageRowid)]) { row in
-            guard case .text("integer")? = row.values["chat_type"],
-                  case .text("integer")? = row.values["message_type"],
-                  let actualChat = try MessagesAttachmentSnapshot.exactText(row.values["chat_guid"]),
-                  let actualMessage = try MessagesAttachmentSnapshot.exactText(row.values["message_guid"]),
+            let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["text_encoding"])
+            guard let actualChat = try encoding.exactText(row.values["chat_guid"]),
+                  let actualMessage = try encoding.exactText(row.values["message_guid"]),
                   actualChat.utf8.elementsEqual(chatGUID.utf8),
                   actualMessage.utf8.elementsEqual(messageGUID.utf8) else { throw Failure.targetDrift }
             matches += 1
         }
         guard matches == 1 else { throw Failure.targetDrift }
         return try MessagesAttachmentSnapshot.read(in: scope, messageRowid: messageRowid)
+    }
+
+    private static func verifyOwner(_ scope: SQLiteReadTransaction, table: MessagesNativeTargetLookup.GUIDTable,
+                                    guid: String, rowid: Int64) throws {
+        let query = try MessagesAttachmentSnapshot.ownerQuery(in: scope, table: table, guid: guid)
+        var found = false
+        try scope.forEachRow(query, [guid], trailingBlob: Data(guid.utf8)) { row in
+            guard !found, case .integer(rowid)? = row.values["rowid"],
+                  case .text("text")? = row.values["kind"] else { throw Failure.targetDrift }
+            found = true
+        }
+        guard found else { throw Failure.targetDrift }
     }
 
     private static func validGUID(_ value: String) -> Bool {

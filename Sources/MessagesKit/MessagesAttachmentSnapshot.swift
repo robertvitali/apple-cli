@@ -20,29 +20,24 @@ enum MessagesAttachmentSnapshot {
             optional: ["filename", "transfer_state"], unsupported: Failure.unsupportedSchema)
         _ = try storedColumns(in: scope, table: "message_attachment_join", required: ["message_id", "attachment_id"],
             usesRowid: false, unsupported: Failure.unsupportedSchema)
+        let probe = MessagesNativeTargetLookup.StoredTextEncoding.probe
+        // Allow up to two UTF-16 bytes per UTF-8 byte before checking decoded
+        // length. Keep Undo Send's existing on-disk limit for its own contract.
+        let maximumStoredBytes = forUndoSend ? "4096" : "4096 * length(\(probe))"
         let filename = attachmentColumns.contains("filename")
-            ? "CASE WHEN typeof(a.filename)='text' AND length(CAST(a.filename AS BLOB)) BETWEEN 1 AND 4096 THEN CAST(a.filename AS BLOB) END"
+            ? "CASE WHEN typeof(a.filename)='text' AND length(CAST(a.filename AS BLOB)) BETWEEN 1 AND \(maximumStoredBytes) THEN CAST(a.filename AS BLOB) END"
             : "NULL"
         // LEFT JOIN preserves dangling membership. The integer guard prevents
         // SQLite numeric coercion from manufacturing an attachment identity.
-        // Keep the usual integer index lookup bounded while also inspecting
-        // malformed keys that SQLite can coerce to this message. Nonnegative
-        // REALs truncate toward zero. TEXT and BLOB sort at or after empty
-        // TEXT. At Int64.max that same sentinel covers saturating REALs.
-        let numericCeiling = messageRowid == .max ? "''" : "(CAST(?1 AS INTEGER)+1)"
         let predicate = forUndoSend
             ? MessagesNativeTargetLookup.undoSendMembership(column: "maj.message_id", id: messageRowid)
-            : """
-                (maj.message_id BETWEEN CAST(?1 AS INTEGER) AND \(numericCeiling) OR maj.message_id>='')
-                AND (maj.message_id=CAST(?1 AS INTEGER) OR CAST(maj.message_id AS INTEGER)=CAST(?1 AS INTEGER))
-                """
-        let probe = forUndoSend ? "\(MessagesNativeTargetLookup.StoredTextEncoding.probe) AS text_encoding, " : ""
+            : try membership(in: scope, table: "message_attachment_join", column: "maj.message_id", id: messageRowid)
         let sql = """
-            SELECT \(probe)typeof(maj.message_id) AS message_type,
+            SELECT \(probe) AS text_encoding, typeof(maj.message_id) AS message_type,
                    typeof(maj.attachment_id) AS edge_type,
                    CASE WHEN typeof(maj.attachment_id)='integer' THEN maj.attachment_id END AS edge_id,
                    a._rowid_ AS attachment_rowid,
-                   CASE WHEN typeof(a.guid)='text' AND length(CAST(a.guid AS BLOB)) BETWEEN 1 AND 4096
+                   CASE WHEN typeof(a.guid)='text' AND length(CAST(a.guid AS BLOB)) BETWEEN 1 AND \(maximumStoredBytes)
                         THEN CAST(a.guid AS BLOB) END AS attachment_guid,
                    \(filename) AS filename,
                    \(NativeAttachmentTransferDecoder.projection(columns: attachmentColumns))
@@ -55,9 +50,8 @@ enum MessagesAttachmentSnapshot {
         var rowids = Set<Int64>()
         var guids = Set<Data>()
         try scope.forEachRow(sql, [String(messageRowid)]) { row in
+            let encoding = try MessagesNativeTargetLookup.StoredTextEncoding(probe: row.values["text_encoding"])
             guard items.count < MessagesAttachmentRetrievalState.maximumAttachments else { throw Failure.tooManyAttachments }
-            let encoding: MessagesNativeTargetLookup.StoredTextEncoding = forUndoSend
-                ? try .init(probe: row.values["text_encoding"]) : .utf8
             guard case .text("integer")? = row.values["message_type"],
                   case .text("integer")? = row.values["edge_type"],
                   case .integer(let edge)? = row.values["edge_id"],
@@ -66,11 +60,48 @@ enum MessagesAttachmentSnapshot {
                   let identity = MessagesAttachmentRetrievalState.Identity(rowid: rowid, guid: guid)
             else { throw Failure.incompleteIdentity }
             guard rowids.insert(rowid).inserted, guids.insert(identity.guid).inserted else { throw Failure.duplicateIdentity }
-            let path: String?
-            path = try encoding.exactText(row.values["filename"])
+            let filename = try encoding.exactText(row.values["filename"])
+            let path = forUndoSend ? filename : filename.flatMap { $0.utf8.count <= 4096 ? $0 : nil }
             items.append(Item(identity: identity, filename: path, transfer: NativeAttachmentTransferDecoder.decode(row)))
         }
         return items
+    }
+
+    // A stored value can predate its column declaration. SQLite applies the
+    // current affinity to index bounds, which can hide a legacy value. Use
+    // the index only for known compatible types. Fallbacks retain the same
+    // snapshot, result limits, cancellation checks and transaction deadline.
+    private static func declaredType(in scope: SQLiteReadTransaction, table: String, column: String) throws -> String? {
+        var result: String?
+        try scope.forEachTableColumn(table) { row in
+            if case .text(let name)? = row.values["column_name"], name.lowercased() == column,
+               case .text(let type)? = row.values["declared_type"] {
+                result = type.uppercased()
+            }
+        }
+        return result
+    }
+
+    static func ownerQuery(in scope: SQLiteReadTransaction, table: MessagesNativeTargetLookup.GUIDTable,
+                           guid: String) throws -> String {
+        switch try declaredType(in: scope, table: table.rawValue, column: "guid") {
+        case "TEXT", "BLOB", "":
+            return MessagesNativeTargetLookup.guidOwnerQuery(for: guid, in: table,
+                physicalRowID: true, includeNumericPrefix: true)
+        default:
+            return """
+                SELECT _rowid_ AS rowid, typeof(guid) AS kind FROM \(table.rawValue)
+                WHERE CAST(guid AS BLOB) = CAST(?1 AS BLOB) OR (typeof(guid)='blob' AND guid=?2)
+                LIMIT 2
+                """
+        }
+    }
+
+    static func membership(in scope: SQLiteReadTransaction, table: String, column: String, id: Int64) throws -> String {
+        let name = String(column.split(separator: ".").last ?? "")
+        let type = try declaredType(in: scope, table: table, column: name)
+        let useRange = type == "INTEGER" || type == "INT" || type == "BLOB" || type == ""
+        return MessagesNativeTargetLookup.undoSendMembership(column: column, id: id, useRange: useRange)
     }
 
     /// Callers project TEXT as BLOB after a storage-class check, retaining bytes

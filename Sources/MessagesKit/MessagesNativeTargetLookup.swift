@@ -56,7 +56,7 @@ enum MessagesNativeTargetLookup {
     // A text lookup can miss a second owner stored as a BLOB. Numeric storage
     // can share bytes only with a numeric spelling, e.g. "123" or "1.5".
     static func guidOwnerQuery(for guid: String, in table: GUIDTable, parameter: Int = 1,
-                               physicalRowID: Bool = false) -> String {
+                               physicalRowID: Bool = false, includeNumericPrefix: Bool = false) -> String {
         let key = physicalRowID ? "_rowid_" : "ROWID"
         let bind = "?\(parameter)"
         let blob = "?\(parameter + 1)"
@@ -71,7 +71,12 @@ enum MessagesNativeTargetLookup {
         }
 
         let numericKeys: String
-        if guid == "Inf" || guid == "-Inf" {
+        if includeNumericPrefix {
+            // Numeric range bounds can inherit TEXT affinity and miss a
+            // legacy physical INTEGER or REAL. Attachment lookups inspect
+            // the bounded numeric prefix before comparing the stored bytes.
+            numericKeys = "guid COLLATE BINARY < ''"
+        } else if guid == "Inf" || guid == "-Inf" {
             numericKeys = number.sign == .minus ? "guid COLLATE BINARY = -1e999" : "guid COLLATE BINARY = 1e999"
         } else {
             // Older SQLite versions round REALs to 15 significant digits when
@@ -133,8 +138,8 @@ enum MessagesNativeTargetLookup {
 
     // BLOBs can hide exponential notation from both equality and the
     // integer cast. Include those candidates so Undo Send rejects the edge.
-    static func undoSendMembership(column: String, id: Int64) -> String {
-        let range = membershipRange(column: column, id: id)
+    static func undoSendMembership(column: String, id: Int64, useRange: Bool = true) -> String {
+        let range = useRange ? membershipRange(column: column, id: id) : "1"
         return """
             \(range) AND (\(column) = CAST(?1 AS INTEGER)
                 OR CAST(\(column) AS INTEGER) = CAST(?1 AS INTEGER)

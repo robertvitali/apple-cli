@@ -740,6 +740,10 @@ JSON output are stable per the versioning policy — breaking changes bump
 
 ### Fixed
 
+- `apple messages attachment status` and `retrieve` now read UTF-16
+  databases and reject ambiguous conversation, message or attachment IDs
+  even when a row number was supplied.
+
 - `apple messages watch` captures changes in UTF-16 stores and processes the four
   message content fields one at a time. It flushes journal pages during large updates,
   which can increase disk reads and briefly block other journal readers.

@@ -6,8 +6,8 @@ import Testing
 @testable import MessagesKit
 
 @Suite struct MessagesAttachmentResolverRegressionTests {
-    private func fixture() throws -> ChatFixture {
-        let fx = try ChatFixture()
+    private func fixture(encoding: ChatFixture.UTF16Encoding? = nil) throws -> ChatFixture {
+        let fx = try ChatFixture(utf16Encoding: encoding)
         let body = NSMutableAttributedString(string: "apple-cli-test \u{fffc}")
         let range = NSRange(location: body.length - 1, length: 1)
         body.addAttribute(.init("__kIMMessagePartAttributeName"), value: NSNumber(value: 1),
@@ -18,6 +18,47 @@ import Testing
                              chatRowid: 3, date: fx.base, cacheHasAttachments: true)
         try fx.exec("INSERT INTO message_attachment_join VALUES(60,10); ALTER TABLE attachment ADD COLUMN transfer_state; UPDATE attachment SET transfer_state=5")
         return fx
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func exactAttachmentSelectorsAcrossEncodings(encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try fixture(encoding: encoding)
+        try fx.exec("UPDATE message SET text='apple-cli-test 📎' WHERE ROWID=60")
+        let expected = try read(fx, sandbox: "apple-cli-test").request
+        for chat in [ChatDB.ExactChatSelector.rowid(3), .guid(expected.chatGUID)] {
+            for message in [ChatDB.ExactMessageSelector.rowid(60), .guid("synthetic-retrieval")] {
+                let resolved = try MessagesAttachmentTargetResolver.read(databasePath: fx.path,
+                    chat: chat, message: message, partIndex: 0, sandboxPrefix: "apple-cli-test",
+                    deadline: .millisecondsFromNow(5000))
+                #expect(try resolved.request.workerPayloadData() == expected.workerPayloadData())
+            }
+        }
+        // This row has no join to the selected message. It still competes for the native transfer.
+        try fx.exec("INSERT INTO attachment(ROWID,guid) VALUES(101,X'613130')")
+        #expect(throws: MessagesAttachmentTargetResolver.Failure.invalidTarget) { try read(fx) }
+    }
+
+    @Test(arguments: [ChatFixture.UTF16Encoding.littleEndian, .bigEndian])
+    func convertedSelectorCannotChooseAnotherGUID(encoding: ChatFixture.UTF16Encoding) throws {
+        let fx = try fixture(encoding: encoding)
+        let chat = "chat-\u{fffd}"
+        let message = "synthetic-retrieval"
+        try fx.exec("UPDATE chat SET guid='\(chat)' WHERE ROWID=3")
+        func select(_ chatID: String, _ messageID: String) throws -> MessagesAttachmentRetrievalRequest {
+            try MessagesAttachmentTargetResolver.read(databasePath: fx.path, chat: .guid(chatID),
+                message: .guid(messageID), partIndex: 0, sandboxPrefix: nil, deadline: .millisecondsFromNow(5000)).request
+        }
+        #expect(try select(chat, message).selectedAttachmentGUID == "a10")
+        for scalar in ["\u{fffe}", "\u{ffff}"] {
+            // SQLite may substitute U+FFFD during parameter transcoding.
+            #expect(throws: MessagesAttachmentTargetResolver.Failure.self) { try select("chat-" + scalar, message) }
+        }
+        // Mismatched message GUIDs must be refused at resolution, before
+        // the separate URL validator rejects non-ASCII routing characters.
+        try fx.exec("UPDATE message SET guid='message-\u{fffd}' WHERE ROWID=60")
+        for scalar in ["\u{fffe}", "\u{ffff}"] {
+            #expect(throws: MessagesAttachmentTargetResolver.Failure.self) { try select(chat, "message-" + scalar) }
+        }
     }
 
     private func read(_ fx: ChatFixture, sandbox: String? = nil,
